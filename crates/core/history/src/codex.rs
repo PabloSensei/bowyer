@@ -76,14 +76,13 @@ fn summary_of_head(env: &dyn Environment, meta: &envs::FileMeta, head: &str) -> 
             Some("turn_context") if summary.model.is_none() => {
                 summary.model = payload.get("model").and_then(Value::as_str).map(str::to_owned);
             }
-            Some("response_item") if summary.first_prompt.is_none() => {
-                if payload.get("role").and_then(Value::as_str) == Some("user") {
+            Some("response_item") if summary.first_prompt.is_none()
+                && payload.get("role").and_then(Value::as_str) == Some("user") => {
                     let text = text_of(payload.get("content").unwrap_or(&Value::Null));
                     if !text.trim().is_empty() && !injected(&text) {
                         summary.first_prompt = Some(model::shorten(text.trim(), 500));
                     }
                 }
-            }
             _ => {}
         }
     }

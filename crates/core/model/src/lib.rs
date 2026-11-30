@@ -906,7 +906,7 @@ fn edit_effects(name: &str, input: &Value) -> Vec<(String, ChangeKind, u32, u32)
     };
     let path = path.to_owned();
     match lower.as_str() {
-        "write" | "write_file" | "create_file" => {
+        "write" | "write_file" | "create_file" | "write_to_file" => {
             let content = str_field(input, &["content", "contents"]).unwrap_or_default();
             vec![(path, ChangeKind::Created, line_count(content), 0)]
         }

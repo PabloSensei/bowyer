@@ -42,7 +42,9 @@ pub(super) fn account_key(env: &EnvId, harness: &HarnessKind) -> String {
 /// The name a window of the limits is kept under.
 pub(super) fn window_kind(kind: WindowKind, model: Option<&str>) -> String {
     match (kind, model) {
-        (WindowKind::FiveHours, _) => "five_hours".to_owned(),
+        (WindowKind::FiveHours, None) => "five_hours".to_owned(),
+        // Antigravity has a five-hour limit per group of models.
+        (WindowKind::FiveHours, Some(model)) => format!("five_hours:{model}"),
         (WindowKind::Week, None) => "week".to_owned(),
         (WindowKind::Week, Some(model)) => format!("week:{model}"),
     }
@@ -299,7 +301,10 @@ impl Shell {
                 let label = match kind.as_str() {
                     "five_hours" => t("plan.five_hours").to_owned(),
                     "week" => t("plan.week").to_owned(),
-                    other => format!("{} · {}", t("plan.week"), other.trim_start_matches("week:")),
+                    other => match other.strip_prefix("five_hours:") {
+                        Some(model) => format!("{} · {model}", t("plan.five_hours")),
+                        None => format!("{} · {}", t("plan.week"), other.trim_start_matches("week:")),
+                    },
                 };
                 let hours = hourly(&view.samples, &kind, now);
                 let bars = hours.into_iter().map(|share| {

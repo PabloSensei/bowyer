@@ -497,7 +497,7 @@ impl ClaudeParser {
         "assistant" => {
             let message_id = value.pointer("/message/id").and_then(Value::as_str).unwrap_or("").to_owned();
             let model = value.pointer("/message/model").and_then(Value::as_str).map(str::to_owned);
-            let usage = usage_of(&value);
+            let usage = usage_of(value);
             if let Some(usage) = usage {
                 if !self.calls_by_message.contains_key(&message_id) {
                     self.call_order.push(message_id.clone());
@@ -509,7 +509,7 @@ impl ClaudeParser {
             {
                 self.transcript.model = Some(model.clone());
             }
-            let blocks = assistant_blocks(&value);
+            let blocks = assistant_blocks(value);
             // Claude Code writes one line per content block of the same message.
             let same_message = self.transcript.entries.last().is_some_and(|last| {
                 last.role == Role::Assistant && !message_id.is_empty() && last.id == message_id

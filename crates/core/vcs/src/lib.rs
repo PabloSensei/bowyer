@@ -5,6 +5,8 @@
 
 use std::io;
 
+pub mod worktree;
+
 use envs::Environment;
 
 /// One changed path as `git status` reports it.

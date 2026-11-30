@@ -15,8 +15,7 @@ fn folders_up(cwd: &str) -> Vec<String> {
     let path = path.trim_end_matches('/');
     let mut folders = Vec::new();
     let mut current = path.to_owned();
-    loop {
-        let Some(cut) = current.rfind('/') else { break };
+    while let Some(cut) = current.rfind('/') {
         // `/home` and `C:/Users` are the last ones: `/` and `C:` are the root.
         if cut == 0 || current[..cut].ends_with(':') && !current[..cut].contains('/') {
             folders.push(current.clone());

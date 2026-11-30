@@ -173,7 +173,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .min_w_0()
-                    .children(text_field_children(&self.model_search, theme.text, theme.over_accent, theme.selection, theme.caret, 15., focused))
+                    .children(text_field_children(&self.model_search, theme.text, theme.text, super::text_selection(&theme), theme.caret, 15., focused))
                     .into_any_element()
             });
         let listed = self.listed_models(harness).unwrap_or_default();

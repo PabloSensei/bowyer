@@ -468,7 +468,7 @@ impl Shell {
                 this.child(div().text_color(theme.text_muted).child("user@host"))
             })
             .when(!form.host.text.is_empty() || in_host, |this| {
-                this.children(text_field_children(&form.host, theme.text, theme.over_accent, theme.selection, theme.caret, 16., in_host))
+                this.children(text_field_children(&form.host, theme.text, theme.text, super::text_selection(&theme), theme.caret, 16., in_host))
             });
         let masked = form.password.masked();
         let password_field = uses_password.then(|| {
@@ -491,7 +491,7 @@ impl Shell {
                 .border_color(if in_password { theme.accent } else { theme.border })
                 .when(masked.text.is_empty() && !in_password, |this| this.child(div().text_color(theme.text_muted).child(placeholder)))
                 .when(!masked.text.is_empty() || in_password, |this| {
-                    this.children(text_field_children(&masked, theme.text, theme.over_accent, theme.selection, theme.caret, 16., in_password))
+                    this.children(text_field_children(&masked, theme.text, theme.text, super::text_selection(&theme), theme.caret, 16., in_password))
                 })
         });
         let fingerprints: Vec<String> = form.unknown_keys.as_ref().map(|keys| keys.fingerprints.clone()).unwrap_or_default();
@@ -546,6 +546,40 @@ impl Shell {
                 .bg(theme.popup_bg)
                 .border_1()
                 .border_color(theme.popup_border)
+                // The way out of the form, as Escape in its field.
+                .relative()
+                .pt(px(30.))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(9.))
+                        .left(px(10.))
+                        .text_size(px(11.))
+                        .text_color(theme.text_muted)
+                        .child(t("settings.hosts")),
+                )
+                .child(
+                    div()
+                        .id("ssh-form-close")
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(6.))
+                        .size(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .text_size(px(16.))
+                        .text_color(theme.error)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.error.opacity(0.15)))
+                        .child("×")
+                        .tooltip(|_, cx| tooltip(t("ssh.close"), Some("Esc".into()), cx))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_ssh_form(window, cx);
+                        })),
+                )
                 .children(hosts)
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(12.5)).child(t("ssh.add")))
                 .child(field)

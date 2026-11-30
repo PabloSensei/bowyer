@@ -18,10 +18,13 @@
 //!
 //! Titles and folders are in `conversation_summaries.db` (SQLite, opened read-only, only
 //! the table `conversation_summaries`); the IDE keeps none, and a host's is not read: there
-//! the title is the first prompt. The conversations' own databases (`conversations/*.db`)
-//! are protocol buffers and are not read, so the model and the tokens of a conversation
-//! are not known. Written from the files of Antigravity 1.5 on the development machine;
-//! the tests use synthetic files.
+//! the title is the first prompt.
+//!
+//! Each conversation also has a database of its own, `conversations/<id>.db` (SQLite whose
+//! rows are protocol buffers). Of it only the table `gen_metadata` is read, one row per
+//! model call, for the model and the tokens of the call (see [`generation_of`]); the rest is
+//! not. Only on this computer, like the index. Written from the files of Antigravity 1.5 on
+//! the development machine; the tests use synthetic files.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
@@ -30,7 +33,7 @@ use std::path::Path;
 use envs::{Environment, FileMeta, ReadRange};
 use model::{
     Block, Entry, HarnessKind, Role, SessionKey, SessionSummary, SourceStamp, ToolKind, ToolResult,
-    Transcript, TurnState,
+    Transcript, TurnState, Usage,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
@@ -73,6 +76,16 @@ fn input_of(args: &Value) -> Value {
     alias("query", &["Query", "query"]);
     alias("url", &["Url"]);
     alias("description", &["toolSummary", "Description", "TaskSummary"]);
+    // What an edit wrote and replaced, for the lines it changed.
+    alias("content", &["CodeContent"]);
+    alias("new_string", &["ReplacementContent"]);
+    alias("old_string", &["TargetContent"]);
+    // `multi_replace_file_content` gives its pieces as a JSON string; a cut one is skipped.
+    if let Some(chunks) = input.get("ReplacementChunks").and_then(Value::as_str).and_then(|text| serde_json::from_str::<Vec<Value>>(text).ok()) {
+        let joined = |key: &str| chunks.iter().filter_map(|chunk| chunk.get(key).and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
+        input.entry("new_string").or_insert_with(|| Value::String(joined("ReplacementContent")));
+        input.entry("old_string").or_insert_with(|| Value::String(joined("TargetContent")));
+    }
     Value::Object(input)
 }
 
@@ -109,10 +122,22 @@ pub struct Parsed {
     pub updated_ms: Option<i64>,
     pub transcript: Transcript,
     pub turn: Option<TurnState>,
+    /// The entry each answer of the model (a `PLANNER_RESPONSE` step) went into, by step.
+    pub answers: HashMap<i64, usize>,
+    /// When each step was made, by step.
+    pub times: HashMap<i64, i64>,
 }
 
 pub fn parse(steps: &[Value]) -> Parsed {
-    let mut parsed = Parsed { first_prompt: None, created_ms: None, updated_ms: None, transcript: Transcript::default(), turn: None };
+    let mut parsed = Parsed {
+        first_prompt: None,
+        created_ms: None,
+        updated_ms: None,
+        transcript: Transcript::default(),
+        turn: None,
+        answers: HashMap::new(),
+        times: HashMap::new(),
+    };
     let transcript = &mut parsed.transcript;
     // The calls of the last model step that wait for their results, in order.
     let mut waiting: VecDeque<(usize, usize)> = VecDeque::new();
@@ -124,6 +149,9 @@ pub fn parse(steps: &[Value]) -> Parsed {
             parsed.updated_ms = Some(parsed.updated_ms.map_or(time, |t| t.max(time)));
         }
         let index = step.get("step_index").and_then(Value::as_i64).unwrap_or(0);
+        if time > 0 {
+            parsed.times.insert(index, time);
+        }
         match (text("source"), text("type")) {
             ("USER_EXPLICIT", "USER_INPUT") => {
                 waiting.clear();
@@ -164,10 +192,14 @@ pub fn parse(steps: &[Value]) -> Parsed {
                     });
                 }
                 parsed.turn = Some(if calls.is_empty() { TurnState::Idle } else { TurnState::ToolPending });
+                let joins = transcript.entries.last().is_some_and(|last| last.role == Role::Assistant);
                 if blocks.is_empty() {
+                    // An empty answer still cost a call: it counts with the entry it ends.
+                    if joins {
+                        parsed.answers.insert(index, transcript.entries.len() - 1);
+                    }
                     continue;
                 }
-                let joins = transcript.entries.last().is_some_and(|last| last.role == Role::Assistant);
                 if !joins {
                     transcript.entries.push(Entry {
                         id: index.to_string(),
@@ -180,6 +212,7 @@ pub fn parse(steps: &[Value]) -> Parsed {
                     });
                 }
                 let at = transcript.entries.len() - 1;
+                parsed.answers.insert(index, at);
                 let entry = &mut transcript.entries[at];
                 for block in blocks {
                     if matches!(block, Block::ToolCall { .. }) {
@@ -217,6 +250,164 @@ pub fn parse(steps: &[Value]) -> Parsed {
         }
     }
     parsed
+}
+
+/// A field of a protocol buffer: a number, or bytes (a string or a message inside).
+enum Field<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
+}
+
+/// The fields of a protocol buffer, in order, up to where it stops reading as one.
+fn fields(mut bytes: &[u8]) -> Vec<(u64, Field<'_>)> {
+    fn varint(bytes: &mut &[u8]) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = bytes.split_first()?;
+            *bytes = rest;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let mut found = Vec::new();
+    while !bytes.is_empty() {
+        let Some(key) = varint(&mut bytes) else { break };
+        let field = match key & 7 {
+            0 => varint(&mut bytes).map(Field::Number),
+            1 | 5 => {
+                let size = if key & 7 == 1 { 8 } else { 4 };
+                let Some((_, rest)) = bytes.split_at_checked(size) else { break };
+                bytes = rest;
+                continue;
+            }
+            2 => varint(&mut bytes).and_then(|size| usize::try_from(size).ok()).and_then(|size| bytes.split_at_checked(size)).map(|(inside, rest)| {
+                bytes = rest;
+                Field::Bytes(inside)
+            }),
+            _ => None,
+        };
+        let Some(field) = field else { break };
+        found.push((key >> 3, field));
+    }
+    found
+}
+
+fn bytes_at(message: &[u8], number: u64) -> Option<&[u8]> {
+    fields(message).into_iter().find_map(|(n, field)| match field {
+        Field::Bytes(bytes) if n == number => Some(bytes),
+        _ => None,
+    })
+}
+
+fn number_at(message: &[u8], number: u64) -> u64 {
+    fields(message)
+        .into_iter()
+        .find_map(|(n, field)| match field {
+            Field::Number(value) if n == number => Some(value),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+fn text_at(message: &[u8], number: u64) -> Option<String> {
+    bytes_at(message, number).and_then(|bytes| std::str::from_utf8(bytes).ok()).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+}
+
+/// A model call of a conversation, from a row of its `gen_metadata`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Generation {
+    /// The call's own name (`request_id`), to count it once.
+    pub id: String,
+    /// The model's name as the API knows it: `gemini-4-neon`, `claude-opus-4-6-thinking`.
+    pub model: Option<String>,
+    /// The name Antigravity shows: `Gemini 4 Neon (High)`.
+    pub label: Option<String>,
+    pub usage: Usage,
+    /// The last step the call saw: its answer is the step after it.
+    pub after_step: Option<i64>,
+}
+
+/// A row of `gen_metadata`. Field 1 is the request: its field 19 is the model, 21 the name
+/// shown for it, 17.2 the tokens (2 input, 3 output with thinking, 5 read from the cache;
+/// 9 and 10 split the output into thinking and answer), and 20 pairs of strings such as
+/// `request_id` and `last_step_index`. A call still running has no tokens yet.
+pub fn generation_of(data: &[u8]) -> Option<Generation> {
+    let request = bytes_at(data, 1)?;
+    let tokens = bytes_at(request, 17).and_then(|stats| bytes_at(stats, 2)).unwrap_or_default();
+    let usage = Usage { input: number_at(tokens, 2), output: number_at(tokens, 3), cache_read: number_at(tokens, 5), ..Usage::default() };
+    let mut generation = Generation { model: text_at(request, 19), label: text_at(request, 21), usage, ..Generation::default() };
+    for (number, field) in fields(request) {
+        let Field::Bytes(pair) = field else { continue };
+        if number != 20 {
+            continue;
+        }
+        match (text_at(pair, 1).as_deref(), text_at(pair, 2)) {
+            (Some("request_id"), Some(value)) => generation.id = value,
+            (Some("last_step_index"), Some(value)) => generation.after_step = value.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(generation)
+}
+
+/// The database of the conversation whose transcript is at `transcript`:
+/// `<data dir>/brain/<id>/.system_generated/logs/…` has `<data dir>/conversations/<id>.db`.
+fn database_of(transcript: &str) -> Option<std::path::PathBuf> {
+    let (logs, id) = conversation_of(transcript)?;
+    let data_dir = Path::new(logs).ancestors().nth(4)?;
+    Some(data_dir.join("conversations").join(format!("{id}.db")))
+}
+
+/// The model calls of a conversation, oldest first; the `last` ones only when given. None
+/// on a host, or when the database cannot be read.
+fn read_generations(env: &dyn Environment, transcript: &str, last: Option<u32>) -> Vec<Generation> {
+    if !env.id().is_local() {
+        return Vec::new();
+    }
+    let Some(db) = database_of(transcript).filter(|db| db.is_file()) else { return Vec::new() };
+    let Ok(connection) = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return Vec::new() };
+    let query = match last {
+        Some(n) => format!("SELECT data FROM (SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT {n}) ORDER BY idx"),
+        None => "SELECT data FROM gen_metadata ORDER BY idx".to_owned(),
+    };
+    let Ok(mut statement) = connection.prepare(&query) else { return Vec::new() };
+    let Ok(rows) = statement.query_map([], |row| row.get::<_, Option<Vec<u8>>>(0)) else { return Vec::new() };
+    rows.flatten().flatten().filter_map(|data| generation_of(&data)).collect()
+}
+
+/// The name of the model a conversation used last: the one Antigravity shows.
+fn last_model(generations: &[Generation]) -> Option<String> {
+    generations.iter().rev().find_map(|g| g.label.clone().or_else(|| g.model.clone()))
+}
+
+/// Counts the model calls into the transcript: the session's tokens, each call's with the
+/// entry of its answer, and the model.
+pub fn count_generations(parsed: &mut Parsed, generations: &[Generation]) {
+    let fallback = parsed.updated_ms.unwrap_or(0);
+    let transcript = &mut parsed.transcript;
+    for generation in generations {
+        let usage = generation.usage;
+        if usage.context() + usage.output == 0 {
+            continue;
+        }
+        let answer = generation.after_step.map(|step| step + 1);
+        let at = answer
+            .and_then(|step| parsed.times.get(&step))
+            .or_else(|| generation.after_step.and_then(|step| parsed.times.get(&step)))
+            .copied()
+            .unwrap_or(fallback);
+        transcript.add_named_call(&generation.id, generation.model.as_deref(), usage, at);
+        if let Some(entry) = answer.and_then(|step| parsed.answers.get(&step)).and_then(|&at| transcript.entries.get_mut(at)) {
+            entry.usage.get_or_insert_with(Usage::default).add(&usage);
+            entry.model = generation.model.clone().or(entry.model.take());
+        }
+    }
+    if let Some(model) = last_model(generations) {
+        transcript.model = Some(model);
+    }
 }
 
 /// A folder from a `file://` URI: `file:///c%3A/Users/me/app` is `C:\Users\me\app` on
@@ -406,7 +597,7 @@ impl HistorySource for AntigravitySource {
                 first_prompt: parsed.first_prompt,
                 cwd: indexed.and_then(|i| i.cwd.clone()),
                 git_branch: None,
-                model: None,
+                model: last_model(&read_generations(env, &meta.path, Some(3))),
                 created_ms: parsed.created_ms.unwrap_or(meta.modified_ms),
                 updated_ms: updated.unwrap_or(meta.modified_ms),
                 turn: parsed.turn,
@@ -419,7 +610,9 @@ impl HistorySource for AntigravitySource {
 
     fn load(&self, env: &dyn Environment, summary: &SessionSummary, _cache: &Path) -> io::Result<Transcript> {
         let (logs, _) = conversation_of(&summary.source.path).ok_or_else(|| io::Error::other("not a transcript path"))?;
-        Ok(parse(&read_steps(env, logs)?).transcript)
+        let mut parsed = parse(&read_steps(env, logs)?);
+        count_generations(&mut parsed, &read_generations(env, &summary.source.path, None));
+        Ok(parsed.transcript)
     }
 }
 
@@ -478,6 +671,116 @@ mod tests {
         assert_eq!(parse(&steps).first_prompt.as_deref(), Some("the whole prompt"));
     }
 
+    /// A protocol buffer field: `(number, value)` with a number or bytes.
+    enum Pb {
+        N(u64, u64),
+        B(u64, Vec<u8>),
+    }
+
+    fn varint(mut value: u64, out: &mut Vec<u8>) {
+        while value >= 0x80 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+
+    fn message(fields: Vec<Pb>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for field in fields {
+            match field {
+                Pb::N(number, value) => {
+                    varint(number << 3, &mut out);
+                    varint(value, &mut out);
+                }
+                Pb::B(number, bytes) => {
+                    varint((number << 3) | 2, &mut out);
+                    varint(bytes.len() as u64, &mut out);
+                    out.extend(bytes);
+                }
+            }
+        }
+        out
+    }
+
+    fn pair(key: &str, value: &str) -> Pb {
+        Pb::B(20, message(vec![Pb::B(1, key.into()), Pb::B(2, value.into())]))
+    }
+
+    /// A `gen_metadata` row as Antigravity 1.5 writes one: other fields before the request,
+    /// a fixed-size field among them.
+    fn generation_row(id: &str, after_step: i64, input: u64, output: u64, cached: u64) -> Vec<u8> {
+        let tokens = message(vec![Pb::N(1, 1532), Pb::N(2, input), Pb::N(3, output), Pb::N(5, cached), Pb::N(6, 24), Pb::N(9, 1), Pb::N(10, output - 1)]);
+        let request = message(vec![
+            Pb::B(1, "<identity>system prompt".into()),
+            Pb::N(3, 1532),
+            Pb::B(17, message(vec![Pb::B(2, tokens), Pb::B(4, "x".into())])),
+            Pb::B(19, "gemini-4-neon".into()),
+            pair("request_id", id),
+            pair("last_step_index", &after_step.to_string()),
+            Pb::B(21, "Gemini 4 Neon (High)".into()),
+        ]);
+        let mut row = message(vec![Pb::B(2, "!".into()), Pb::B(3, message(vec![Pb::N(1, 1532)]))]);
+        row.extend([0x2d, 1, 2, 3, 4]); // field 5, fixed 32 bits
+        row.extend(message(vec![Pb::B(1, request)]));
+        row
+    }
+
+    #[test]
+    fn a_generation_row_gives_the_model_and_the_tokens() {
+        let generation = generation_of(&generation_row("conv-3", 4, 120, 30, 9_000)).unwrap();
+        assert_eq!(generation.id, "conv-3");
+        assert_eq!(generation.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(generation.label.as_deref(), Some("Gemini 4 Neon (High)"));
+        assert_eq!(generation.usage, Usage { input: 120, output: 30, cache_read: 9_000, ..Usage::default() });
+        assert_eq!(generation.after_step, Some(4));
+        // A call still running has a request without tokens; broken bytes give nothing.
+        let running = message(vec![Pb::B(1, message(vec![Pb::B(21, "Gemini 4 Neon (High)".into())]))]);
+        assert_eq!(generation_of(&running).unwrap().usage, Usage::default());
+        assert_eq!(generation_of(&[0x0a, 0xff]), None);
+    }
+
+    #[test]
+    fn the_calls_count_with_the_answers_they_made() {
+        let mut parsed = parse(&conversation());
+        let generations = [
+            generation_of(&generation_row("c-0", 1, 100, 20, 1_000)).unwrap(),
+            generation_of(&generation_row("c-1", 4, 50, 10, 2_000)).unwrap(),
+            Generation { label: Some("Gemini 4 Neon (High)".into()), ..Generation::default() },
+        ];
+        count_generations(&mut parsed, &generations);
+        let transcript = &parsed.transcript;
+        assert_eq!(transcript.total_usage, Usage { input: 150, output: 30, cache_read: 3_000, ..Usage::default() });
+        assert_eq!(transcript.last_usage.map(|u| u.context()), Some(2_050), "the context is the last call's");
+        assert_eq!(transcript.model.as_deref(), Some("Gemini 4 Neon (High)"));
+        assert_eq!(transcript.usage_by_model, vec![("gemini-4-neon".to_owned(), transcript.total_usage)]);
+        assert_eq!(transcript.last_call_ms, parse_rfc3339_ms("2026-03-01T10:00:04Z"), "the time of the answer, the step after the call");
+        let answer = &transcript.entries[1];
+        assert_eq!(answer.usage, Some(transcript.total_usage), "both answers went into one entry");
+        assert_eq!(answer.model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn edits_count_their_lines() {
+        let chunks = serde_json::json!([
+            {"TargetContent": "a", "ReplacementContent": "a\nb", "StartLine": "1", "EndLine": "1"},
+            {"TargetContent": "c", "ReplacementContent": "d", "StartLine": "5", "EndLine": "5"}
+        ])
+        .to_string();
+        let steps = vec![
+            serde_json::json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>Edit</USER_REQUEST>"}),
+            serde_json::json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "write_to_file", "args": {"TargetFile": "/w/new.md", "CodeContent": "one\ntwo\nthree\n", "Overwrite": "true"}},
+                {"name": "replace_file_content", "args": {"TargetFile": "/w/old.rs", "TargetContent": "x", "ReplacementContent": "y\nz"}},
+                {"name": "multi_replace_file_content", "args": {"TargetFile": "/w/many.rs", "ReplacementChunks": chunks}},
+                {"name": "multi_replace_file_content", "args": {"TargetFile": "/w/cut.rs", "ReplacementChunks": "[{\"TargetCon"}}
+            ]}),
+        ];
+        let changes = parse(&steps).transcript.changes();
+        let lines: Vec<(&str, u32, u32)> = changes.iter().map(|c| (c.path.as_str(), c.added, c.removed)).collect();
+        assert_eq!(lines, vec![("/w/new.md", 3, 0), ("/w/old.rs", 2, 1), ("/w/many.rs", 3, 2), ("/w/cut.rs", 0, 0)]);
+    }
+
     #[test]
     fn a_workspace_uri_is_a_folder() {
         assert_eq!(folder_of_uri("file:///c%3A/Users/me/my%20app", true).as_deref(), Some("C:\\Users\\me\\my app"));
@@ -505,6 +808,13 @@ mod tests {
             )
             .unwrap();
         drop(index);
+        std::fs::create_dir_all(gemini.join("antigravity/conversations")).unwrap();
+        let calls = Connection::open(gemini.join("antigravity/conversations/11111111-2222-3333-4444-555555555555.db")).unwrap();
+        calls.execute_batch("CREATE TABLE gen_metadata (idx integer, data blob, size integer NOT NULL DEFAULT 0, PRIMARY KEY (idx));").unwrap();
+        for (idx, row) in [generation_row("c-0", 1, 100, 20, 1_000), generation_row("c-1", 4, 50, 10, 2_000)].into_iter().enumerate() {
+            calls.execute("INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)", rusqlite::params![idx as i64, row]).unwrap();
+        }
+        drop(calls);
         let env = LocalEnvironment::with_home(dir.path());
         let mut sessions = AntigravitySource.scan(&env, &(), dir.path()).unwrap();
         sessions.sort_by(|a, b| a.key.id.cmp(&b.key.id));
@@ -514,7 +824,11 @@ mod tests {
         assert_eq!(sessions[0].updated_ms, parse_rfc3339_ms("2026-03-01T10:05:00.123Z").unwrap());
         assert_eq!(sessions[1].title, "", "the IDE keeps no index: the first prompt names it");
         assert_eq!(sessions[1].first_prompt.as_deref(), Some("From the IDE"));
+        assert_eq!(sessions[0].model.as_deref(), Some("Gemini 4 Neon (High)"), "the model from the conversation's database");
+        assert_eq!(sessions[1].model, None, "no database, no model");
         let transcript = AntigravitySource.load(&env, &sessions[0], dir.path()).unwrap();
         assert_eq!(transcript.entries.len(), 2);
+        assert_eq!(transcript.total_usage.output, 30);
+        assert_eq!(transcript.last_usage.map(|u| u.context()), Some(2_050));
     }
 }

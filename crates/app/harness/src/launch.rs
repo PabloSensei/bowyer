@@ -288,6 +288,7 @@ fn spawn_local_terminal(cwd: Option<&str>, program: Option<(&str, &[String])>) -
 
 /// The shell a fenced code block is written for, if it is one a terminal can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // PowerShell is its name
 pub enum Shell {
     PowerShell,
     Posix,

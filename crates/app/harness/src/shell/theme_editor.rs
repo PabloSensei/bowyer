@@ -350,7 +350,7 @@ impl Shell {
             .border_1()
             .border_color(if typing_name { theme.accent } else { theme.border })
             .text_size(px(13.))
-            .children(text_field_children(&editor.name, theme.text, theme.over_accent, theme.selection, theme.caret, 16., typing_name));
+            .children(text_field_children(&editor.name, theme.text, theme.text, super::text_selection(&theme), theme.caret, 16., typing_name));
         let rows = Arc::new(rows());
         let count = rows.len();
         let list = uniform_list(
@@ -391,7 +391,7 @@ impl Shell {
                                     .border_1()
                                     .border_color(if Color::from_text(&editor.hex.text).is_some() { theme.accent } else { theme.error })
                                     .font_family(super::MONO)
-                                    .children(text_field_children(&editor.hex, theme.text, theme.over_accent, theme.selection, theme.caret, 13., focused))
+                                    .children(text_field_children(&editor.hex, theme.text, theme.text, super::text_selection(&theme), theme.caret, 13., focused))
                                     .into_any_element()
                             } else {
                                 let hex = tokens.get(name).map(Color::to_text).unwrap_or_default();

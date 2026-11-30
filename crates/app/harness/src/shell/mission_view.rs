@@ -78,6 +78,15 @@ struct Card {
     /// When the session last wrote, for one elsewhere.
     updated_ms: Option<i64>,
     activity: usize,
+    /// A turn of the window that works yet gets nowhere: it tries its model again, or has
+    /// said nothing for a while.
+    stalled: Option<Stall>,
+}
+
+#[derive(Clone, Debug)]
+enum Stall {
+    Retrying { attempt: u32, max: u32 },
+    Quiet(std::time::Duration),
 }
 
 /// The end of a session elsewhere, as last read.
@@ -206,6 +215,11 @@ impl Shell {
                 started: Some(run.started),
                 updated_ms: None,
                 activity: run.turn.as_ref().map(activity).unwrap_or(0),
+                stalled: match (&run.retry, run.quiet_for()) {
+                    (Some((retry, _)), _) if !run.finished => Some(Stall::Retrying { attempt: retry.attempt, max: retry.max_retries }),
+                    (_, Some(quiet)) => Some(Stall::Quiet(quiet)),
+                    _ => None,
+                },
             });
         }
         // Sessions at work elsewhere, the latest first; one the window runs shows as its turn.
@@ -244,6 +258,7 @@ impl Shell {
                         started: None,
                         updated_ms: Some(summary.updated_ms),
                         activity: preview.map_or(0, |preview| preview.activity),
+                        stalled: None,
                     },
                 ))
             })
@@ -444,7 +459,8 @@ impl Shell {
         }
         let count = |state: CardState| cards.iter().filter(|card| card.state == state).count();
         let pace: f32 = cards.iter().map(|card| self.pace(&card.id)).sum();
-        let spent: f64 = cards.iter().filter_map(|card| card.cost).sum();
+        // Folded from 0: a sum of nothing is -0, shown as "$-0.00".
+        let spent: f64 = cards.iter().filter_map(|card| card.cost).fold(0.0, |all, cost| all + cost);
         let five_hours = match self.plans.get(&(EnvId::local(), HarnessKind::Claude)).and_then(|state| state.plan.as_ref()) {
             Some(Plan::Limits { windows, .. }) => windows.iter().find(|window| window.kind == WindowKind::FiveHours).map(|window| window.percent),
             _ => None,
@@ -554,12 +570,17 @@ impl Shell {
     fn render_card(&self, ix: usize, card: &Card, scroll: &ScrollHandle, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let theme = *theme;
         let now = now_ms();
-        let (label, color) = match card.state {
-            CardState::Working => (t("mission.state.working"), theme.accent),
-            CardState::Waiting => (t("mission.state.waiting"), theme.warning_mark),
-            CardState::Background => (t("status.background"), theme.text_secondary),
-            CardState::Done => (t("mission.state.done"), theme.success),
-            CardState::Failed => (t("mission.state.failed"), theme.error),
+        let stalled = card.stalled.as_ref().filter(|_| card.state == CardState::Working).map(|stall| match stall {
+            Stall::Retrying { attempt, max } => (t("mission.state.retrying").replace("{n}", &format!("{attempt}/{max}")), theme.warning_mark),
+            Stall::Quiet(quiet) => (t("mission.state.quiet").replace("{t}", &super::lasted(*quiet)), theme.text_secondary),
+        });
+        let (label, color): (String, Hsla) = match card.state {
+            _ if stalled.is_some() => stalled.clone().unwrap_or_default(),
+            CardState::Working => (t("mission.state.working").to_owned(), theme.accent),
+            CardState::Waiting => (t("mission.state.waiting").to_owned(), theme.warning_mark),
+            CardState::Background => (t("status.background").to_owned(), theme.text_secondary),
+            CardState::Done => (t("mission.state.done").to_owned(), theme.success),
+            CardState::Failed => (t("mission.state.failed").to_owned(), theme.error),
         };
         // A slow glow while the card waits for the user.
         let glow = (card.state == CardState::Waiting).then(|| ((now as f64 / 400.0).sin() * 0.5 + 0.5) as f32);
@@ -574,6 +595,7 @@ impl Shell {
             .text_color(color)
             .bg(color.opacity(0.13))
             .child(match card.state {
+                _ if stalled.is_some() => "◌",
                 CardState::Working => if blink { "●" } else { "○" },
                 CardState::Waiting => "●",
                 CardState::Done => "✓",

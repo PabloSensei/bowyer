@@ -60,6 +60,8 @@ mod spend_view;
 mod mission_view;
 mod memory_tunnel;
 mod model_picker;
+mod welcome_view;
+mod worktree_view;
 
 pub const APP_NAME: &str = "Bowyer";
 
@@ -273,6 +275,32 @@ struct Row {
     start: Option<library::SessionStart>,
     /// The environment and harness of a harness group: its version and updates.
     harness: Option<(model::EnvId, HarnessKind)>,
+    /// Inside the card of a group of the tree's first level (an environment, the pinned
+    /// sessions): whether the row opens it and whether it closes it.
+    block: Option<Block>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Block {
+    head: bool,
+    tail: bool,
+    /// The card is one environment: its rows need not name the host.
+    by_env: bool,
+}
+
+/// Puts the rows under each group of the first level into a card of their own, so the
+/// machines (or the harnesses, by another grouping) stand apart.
+fn mark_blocks(rows: &mut [Row]) {
+    let (mut open, mut by_env) = (false, false);
+    for ix in 0..rows.len() {
+        let top = rows[ix].depth == 0;
+        if top {
+            open = matches!(rows[ix].kind, TreeNodeKind::Group(_));
+            by_env = matches!(&rows[ix].kind, TreeNodeKind::Group(id) if id == model::EnvId::LOCAL || id.starts_with("ssh:"));
+        }
+        let tail = rows.get(ix + 1).is_none_or(|next| next.depth == 0);
+        rows[ix].block = open.then_some(Block { head: top, tail, by_env });
+    }
 }
 
 /// What a session is doing now, by where its last turn stands and when it last wrote.
@@ -418,6 +446,34 @@ struct LiveRun {
     saying: bool,
     error: Option<String>,
     stderr: String,
+    /// The harness could not reach its model and tries again, since when it said so.
+    retry: Option<(live::ApiRetry, std::time::Instant)>,
+    /// When the harness last said anything: a turn that runs and says nothing for long
+    /// shows that it is quiet.
+    heard_at: std::time::Instant,
+}
+
+/// How long a running turn may say nothing before the window says it is quiet.
+const QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl LiveRun {
+    /// How long the harness has said nothing while its turn runs and waits for nobody: not
+    /// while it rests between background work, asks the user, or tries its model again.
+    fn quiet_for(&self) -> Option<std::time::Duration> {
+        let quiet = self.heard_at.elapsed();
+        (!self.finished && !self.resting && self.asks.is_empty() && self.retry.is_none() && quiet >= QUIET_AFTER).then_some(quiet)
+    }
+
+    /// Whether the turn runs and could turn quiet: the window looks again every second.
+    fn running_quietly_soon(&self) -> bool {
+        !self.finished && !self.resting && self.asks.is_empty()
+    }
+}
+
+/// `45 s`, `2 min 05 s`: how long something has lasted, for a line of the window.
+fn lasted(duration: std::time::Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds < 60 { format!("{seconds} s") } else { format!("{} min {:02} s", seconds / 60, seconds % 60) }
 }
 
 /// Models a turn can ask for, per harness; `None` is the harness default.
@@ -745,6 +801,15 @@ pub struct Shell {
     /// and folder. Another session open reads them again.
     extensions_of: Option<(model::EnvId, HarnessKind, Option<String>)>,
     status: Option<String>,
+    /// The memory's config of a turn on a host, by its text, already put there: where and
+    /// when. The next turns name the file instead of a round trip before they start.
+    placed_mcp: HashMap<String, (String, std::time::Instant)>,
+    /// The list of what the open session's turn runs in the background is unfolded.
+    background_open: bool,
+    /// The branch of the open session when it runs in a worktree of its own.
+    worktree: Option<worktree_view::Worktree>,
+    /// Worktrees the window merged or threw away: their sessions are read, not continued.
+    removed_worktrees: Vec<String>,
     pub(crate) focus: FocusHandle,
 }
 
@@ -933,6 +998,10 @@ impl Shell {
             extensions: None,
             extensions_of: None,
             status: None,
+            placed_mcp: HashMap::new(),
+            background_open: false,
+            worktree: None,
+            removed_worktrees: Vec::new(),
             focus: cx.focus_handle(),
         };
         shell.reload(cx);
@@ -1129,6 +1198,7 @@ impl Shell {
                         turn: summary.turn,
                         start: None,
                         harness: None,
+                        block: None,
                     })
                 })
                 .collect();
@@ -1163,8 +1233,10 @@ impl Shell {
                 // Only a harness the window can run takes a new session from the tree.
                 start: node.start.clone().filter(|start| can_run_live(&start.harness)),
                 harness: node.harness.clone(),
+                block: None,
             })
             .collect();
+        mark_blocks(&mut self.rows);
     }
 
     /// Closes every folder, group and opened session; opens the folders and groups again when
@@ -1227,6 +1299,21 @@ impl Shell {
         if self.hits.is_none() {
             self.rebuild_rows();
         }
+    }
+
+    /// The button over the tree: the open session found in it, however folded the tree is,
+    /// and out of a search first.
+    fn locate_open(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.open.as_ref().map(|open| open.summary.key.clone()).or_else(|| self.selected.clone()) else { return };
+        self.selected = Some(key);
+        if self.hits.is_some() || !self.search.text.is_empty() {
+            // Back from the search, the tree shows the selected session by itself.
+            self.search = TextField::from_text("");
+            self.start_search(cx);
+        } else {
+            self.show_selected_in_tree();
+        }
+        cx.notify();
     }
 
     /// The open session in the tree: opened up to it, selected and scrolled into view.
@@ -1759,7 +1846,7 @@ impl Shell {
     /// history is a file that grows; the rest of the host is scanned when asked.
     fn poll_open_remote(&mut self, cx: &mut Context<Self>) {
         self.poll_ticks += 1;
-        if self.polling_remote || self.poll_ticks % 2 != 0 || self.loading || self.live_running() {
+        if self.polling_remote || !self.poll_ticks.is_multiple_of(2) || self.loading || self.live_running() {
             return;
         }
         let Some(open) = &self.open else { return };
@@ -1938,7 +2025,11 @@ impl Shell {
         if self.pending_open.as_ref().is_some_and(|pending| *pending != key) {
             self.pending_open = None;
         }
-        self.runs.retain(|run| !run.finished);
+        // A finished turn of the session read again stays on screen until the history that
+        // holds it is read: without it the rows of the turn were empty for as long as the
+        // reading took (a second over SSH), and the conversation looked wiped.
+        let reloading = self.open.as_ref().is_some_and(|open| open.summary.key == key);
+        self.runs.retain(|run| !run.finished || (reloading && run.key == key));
         let (Some(summary), Some(env)) = (self.summary(&key).cloned(), self.env_for(&key.env)) else {
             cx.notify();
             return;
@@ -2017,6 +2108,8 @@ impl Shell {
                         log::info!("session {} shown in {} ms", summary.key.id, asked_at.elapsed().as_millis());
                         this.load_retry = None;
                         this.ide = None;
+                        // The history now holds the finished turn kept on screen meanwhile.
+                        this.runs.retain(|run| !run.finished);
                         // A turn the window still runs in this session shows after the history
                         // it began on; the history on disk already has part of it.
                         let running = this.runs.iter().find(|run| !run.key.id.is_empty() && run.key == summary.key);
@@ -2444,7 +2537,7 @@ impl Shell {
         }
         match (item, &target.kind) {
             (DragItem::Session(key, _), TreeNodeKind::Folder(folder)) => {
-                let position = now_ms() as f64 * -1.0; // On top of the folder in manual order.
+                let position = -(now_ms() as f64); // On top of the folder in manual order.
                 let _ = self.lib().move_session(key, Some(*folder), position);
             }
             (DragItem::Session(key, _), TreeNodeKind::Group(_)) => {
@@ -2796,7 +2889,7 @@ impl Shell {
                     .flex_1()
                     .items_center()
                     .min_w_0()
-                    .children(text_field_children(&self.search, theme.text, theme.over_accent, theme.selection, theme.caret, 16., focused))
+                    .children(text_field_children(&self.search, theme.text, theme.text, text_selection(&theme), theme.caret, 16., focused))
                     .into_any_element()
             })
             .when(!self.search.text.is_empty(), |this| {
@@ -2882,6 +2975,9 @@ impl Shell {
                     .child(icon_button("new-folder", "general/newFolder", t("new_folder"), None, &theme).on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| this.new_folder(cx, window)),
                     ))
+                    .child(icon_button("locate-open", "general/locate", t("tree.locate"), None, &theme).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.locate_open(cx)),
+                    ))
                     .child(icon_button("collapse-all", "general/collapseAll", t("tree.collapse_all"), None, &theme).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_collapse_all(cx)),
                     ))
@@ -2904,7 +3000,15 @@ impl Shell {
             div()
                 .p(px(16.))
                 .text_color(theme.text_muted)
-                .child(if self.hits.is_some() { t("no_results") } else if self.scanning > 0 { t("scanning") } else { t("no_results") })
+                .child(if self.hits.is_some() {
+                    t("no_results")
+                } else if self.scanning > 0 {
+                    t("scanning")
+                } else if self.summaries.is_empty() {
+                    t("no_sessions")
+                } else {
+                    t("no_results")
+                })
         });
 
         let footer = div()
@@ -2947,10 +3051,9 @@ impl Shell {
 
         let status_line = if self.scanning > 0 {
             Some(format!("{}  {count} {}", t("scanning"), t("sessions_count")))
-        } else if self.scan_failures.is_empty() {
-            self.status.clone()
         } else {
-            None
+            // What the window just did shows even when a host cannot be read.
+            self.status.clone()
         };
         // A host that cannot be read takes one short line, whatever ssh printed: the tree
         // keeps its room. The whole message is in the line's tooltip.
@@ -3084,7 +3187,7 @@ impl Shell {
                 .bg(theme.editor_bg)
                 .border_1()
                 .border_color(theme.accent)
-                .children(text_field_children(field, theme.text, theme.over_accent, theme.selection, theme.caret, 16., self.rename_focus.is_focused(window)))
+                .children(text_field_children(field, theme.text, theme.text, text_selection(&theme), theme.caret, 16., self.rename_focus.is_focused(window)))
                 .into_any_element(),
             None => div().flex_1().min_w_0().truncate().child(row.label.clone()).into_any_element(),
         };
@@ -3104,7 +3207,8 @@ impl Shell {
                 div().text_color(theme.text_muted).text_size(px(11.)).child(row.count.to_string()).into_any_element(),
                 Some(DragItem::Folder(*id, row.label.clone())),
             ),
-            TreeNodeKind::Group(_) => {
+            TreeNodeKind::Group(id) => {
+                let head = row.block.is_some_and(|block| block.head);
                 // A harness row shows its version there, and an arrow when a newer one is out.
                 let version = row
                     .harness
@@ -3130,15 +3234,27 @@ impl Shell {
                             this.start_draft_at(start.clone(), window, cx);
                         }))
                 });
+                // The head of a card: what it holds, by an icon, and its count in a pill.
+                let lead = match id.as_str() {
+                    _ if !head => div().into_any_element(),
+                    library::PINNED_GROUP => icon_sized("general/pin", 14., &theme).into_any_element(),
+                    model::EnvId::LOCAL => icon_sized("own/computer", 14., &theme).into_any_element(),
+                    id if id.starts_with("ssh:") => icon_sized("toolwindows/services", 14., &theme).into_any_element(),
+                    id => match HarnessKind::from_id(id) {
+                        HarnessKind::Other(_) => div().into_any_element(),
+                        harness => critter(&harness, harness_color(&harness), 14.).into_any_element(),
+                    },
+                };
+                let count = div().text_size(px(11.)).text_color(theme.text_muted).child(row.count.to_string());
                 (
-                    div().into_any_element(),
+                    lead,
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .children(version)
                         .children(new_session)
-                        .child(div().text_color(theme.text_muted).text_size(px(11.)).child(row.count.to_string()))
+                        .child(if head { count.px(px(6.)).rounded(px(8.)).bg(theme.hover) } else { count })
                         .into_any_element(),
                     None,
                 )
@@ -3180,7 +3296,7 @@ impl Shell {
                         .gap(px(4.))
                         .text_color(theme.text_muted)
                         .text_size(px(11.))
-                        .when(!key.env.is_local(), |this| this.child(key.env.ssh_host().unwrap_or("").to_owned()))
+                        .when(!key.env.is_local() && !row.block.is_some_and(|block| block.by_env), |this| this.child(key.env.ssh_host().unwrap_or("").to_owned()))
                         .when(key.harness == HarnessKind::Claude && self.pays_by_key(&key.env), |this| {
                             this.child(
                                 div()
@@ -3217,6 +3333,8 @@ impl Shell {
             }
         };
         let is_group = matches!(row.kind, TreeNodeKind::Group(_));
+        let block = row.block;
+        let is_head = block.is_some_and(|block| block.head);
         let is_more = matches!(row.kind, TreeNodeKind::More(..));
         let search_detail = (self.hits.is_some()).then(|| row.detail.clone()).flatten();
         let hover = theme.selection_hover;
@@ -3235,8 +3353,9 @@ impl Shell {
             // Room for the scrollbar, which widens over the right edge under the mouse.
             .pr(px(TREE_ROW_END))
             .rounded(px(6.))
-            .text_size(px(if is_group { 12. } else { 13. }))
-            .when(is_group, |this| this.text_color(theme.text_secondary).font_weight(FontWeight::MEDIUM))
+            .text_size(px(if is_group && !is_head { 12. } else { 13. }))
+            .when(is_group && !is_head, |this| this.text_color(theme.text_secondary).font_weight(FontWeight::MEDIUM))
+            .when(is_head, |this| this.text_color(theme.text).font_weight(FontWeight::SEMIBOLD))
             .when(is_more, |this| this.text_size(px(12.)).text_color(theme.accent))
             .when(selected, |this| this.bg(theme.selection_inactive))
             .when(!selected, |this| this.hover(move |style| style.bg(hover)));
@@ -3253,6 +3372,7 @@ impl Shell {
                     .child(div().flex().items_center().gap(px(6.)).child(lead).child(label).child(trailing))
                     .child(div().pl(px(22.)).truncate().text_size(px(11.5)).text_color(theme.text_muted).child(matched_snippet(&detail, &theme))),
             ),
+            None if block.is_some() => base.h_full().child(chevron).child(lead).child(label).child(trailing),
             None => base.h(px(TREE_ROW)).child(chevron).child(lead).child(label).child(trailing),
         }
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -3290,7 +3410,33 @@ impl Shell {
                 cx.new(|_| Ghost(label))
             });
         }
-        element.into_any_element()
+        let Some(block) = block else { return element.into_any_element() };
+        // A slice of the card: the head rounds its top, the last row its bottom, and a little
+        // room stays between one card and the next.
+        let card = theme.text.opacity(if theme.dark { 0.035 } else { 0.025 });
+        let head_bg = theme.text.opacity(if theme.dark { 0.06 } else { 0.045 });
+        div()
+            .h(px(TREE_ROW))
+            .w_full()
+            .flex()
+            .flex_col()
+            .pr(px(TREE_CARD_END))
+            .when(block.head, |this| this.pt(px(4.)))
+            .when(block.tail, |this| this.pb(px(4.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .bg(if block.head { head_bg } else { card })
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .when(block.head, |this| this.border_t_1().rounded_t(px(8.)))
+                    .when(block.tail, |this| this.border_b_1().rounded_b(px(8.)))
+                    .child(element),
+            )
+            .into_any_element()
     }
 
     // Centre pane ----------------------------------------------------------------------
@@ -3383,13 +3529,24 @@ impl Shell {
     fn render_conversation_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = *cx.global::<Theme>();
         let pane = island(&theme).flex_1().min_w_0().h_full().bg(theme.editor_bg);
+        let worktree_chip = self.render_worktree_chip(&theme, cx);
+        let worktree_menu = self.render_worktree_menu(&theme, cx);
         let Some(open) = &self.open else {
             if !self.loading
                 && let Some(error) = self.load_error.clone()
             {
                 return pane.child(self.render_load_error(&error, cx));
             }
-            let message = if self.loading { t("loading").to_owned() } else { t("no_session").to_owned() };
+            if self.shows_welcome() {
+                return pane.child(self.render_welcome(cx));
+            }
+            let message = if self.loading {
+                t("loading")
+            } else if self.summaries.is_empty() {
+                t("scanning")
+            } else {
+                t("no_session")
+            };
             return pane.child(
                 div()
                     .size_full()
@@ -3420,6 +3577,7 @@ impl Shell {
                     .gap(px(10.))
                     .min_w_0()
                     .child(env_badge(&summary.key.env, &theme))
+                    .children(worktree_chip)
                     .child(badge(&summary.key.harness, harness_color(&summary.key.harness)))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).truncate().child(title))
                     .when(self.loading, |this| this.child(div().text_color(theme.text_muted).child(t("loading")))),
@@ -3451,6 +3609,24 @@ impl Shell {
                         |this, _: &ClickEvent, window, cx| this.resume_in_terminal(window, cx),
                     ))),
             );
+        // Where the conversation is while a turn runs (`BOWYER_LOG=debug`): text that jumps
+        // shows here as a position that goes back or a height of the view that changes.
+        if self.live_running() && log::log_enabled!(target: "scroll", log::Level::Debug) {
+            let state = &open.list;
+            let top = state.logical_scroll_top();
+            log::debug!(
+                target: "scroll",
+                "t={} follow={} top={}+{:.0} px={:.0} max={:.0} view={:.0} rows={}",
+                now_ms() % 100_000,
+                state.is_following_tail(),
+                top.item_ix,
+                f32::from(top.offset_in_item),
+                -f32::from(state.scroll_px_offset_for_scrollbar().y),
+                f32::from(state.max_offset_for_scrollbar().y),
+                f32::from(state.viewport_bounds().size.height),
+                state.item_count()
+            );
+        }
         let list = list(open.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)))
             .size_full();
         let list = scrollable("conversation-scroll", &open.list, list, &theme, window, cx).size_full();
@@ -3471,7 +3647,7 @@ impl Shell {
             .child(header)
             .when_some(preview, |this, preview| this.child(preview))
             .when(self.preview.is_none() && self.diff_view.is_none() && self.commit_view.is_none() && !turn_shown, |this| {
-                this.child(div().relative().flex_1().min_h_0().child(list).children(jump_down).children(extensions))
+                this.child(div().relative().flex_1().min_h_0().child(list).children(jump_down).children(extensions).children(worktree_menu))
             })
             .child(composer)
     }
@@ -4188,6 +4364,12 @@ impl HarnessColor for SessionKey {
 
 // Pieces of drawing ----------------------------------------------------------------------
 
+/// The background of selected text, in answers and in every text field. The theme's own
+/// `selection` marks rows of lists: in light themes it is too pale to show on text.
+pub(crate) fn text_selection(theme: &Theme) -> Hsla {
+    theme.accent.opacity(0.32)
+}
+
 /// The mark of the application: a bow loosing three arrows, drawn by Gemini.
 fn logo(size: f32) -> impl IntoElement {
     img("brand/bowyer.png").size(px(size)).rounded(px(size * 0.22))
@@ -4237,6 +4419,9 @@ fn env_badge(env: &model::EnvId, theme: &Theme) -> impl IntoElement + use<> {
 
 /// The space at the end of a tree row: the counts and times stay clear of the scrollbar.
 const TREE_ROW_END: f32 = 18.;
+
+/// The room between a card of the tree and its right edge, where the scrollbar widens.
+const TREE_CARD_END: f32 = 4.;
 
 fn chip(id: &'static str, label: impl Into<SharedString>, theme: &Theme) -> Stateful<Div> {
     let hover = theme.hover;
@@ -4450,7 +4635,7 @@ fn scan_problem(error: &str) -> String {
     }
     // The scan's own prefix (`host · Harness: `) goes; ssh's last line tells the most.
     let said = error.split_once(": ").map_or(error, |(_, rest)| rest);
-    let last = said.lines().map(str::trim).filter(|line| !line.is_empty()).next_back().unwrap_or(said);
+    let last = said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or(said);
     last.chars().take(200).collect()
 }
 
@@ -4505,7 +4690,7 @@ fn code_block_text(language: &str, text: &str, theme: &Theme, selected: Option<s
             offset += line.len() + 1;
         }
     }
-    let highlights = selection::with_selection(text, code_highlights(text, &spans, theme), selected, theme.accent.opacity(0.32));
+    let highlights = selection::with_selection(text, code_highlights(text, &spans, theme), selected, text_selection(theme));
     StyledText::new(text.to_owned()).with_highlights(highlights)
 }
 
@@ -4572,7 +4757,7 @@ fn rich_text(rich: &Rich, theme: &Theme, selected: Option<std::ops::Range<usize>
             (range, style)
         })
         .collect();
-    let highlights = selection::with_selection(&rich.text, highlights, selected, theme.accent.opacity(0.32));
+    let highlights = selection::with_selection(&rich.text, highlights, selected, text_selection(theme));
     StyledText::new(rich.text.clone()).with_highlights(highlights)
 }
 
@@ -4607,6 +4792,9 @@ impl Shell {
     /// Runs a block of code from the conversation in the terminal of the window, in the
     /// session's folder on its host; an external terminal when that cannot start.
     fn run_block(&mut self, shell: launch::Shell, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_folder_gone(cx) {
+            return;
+        }
         let Some(open) = &self.open else { return };
         let Some(env) = self.env_for(&open.summary.key.env) else { return };
         let cwd = open.summary.cwd.clone();
@@ -4625,6 +4813,9 @@ impl Shell {
 
     /// The open session resumed in its harness's own interface, in the terminal of the window.
     pub(super) fn resume_in_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_folder_gone(cx) {
+            return;
+        }
         let Some(open) = &self.open else { return };
         let Some(env) = self.env_for(&open.summary.key.env) else { return };
         let summary = open.summary.clone();

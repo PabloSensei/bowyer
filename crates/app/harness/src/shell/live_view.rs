@@ -122,6 +122,28 @@ fn draft_slot(key: &SessionKey, cwd: Option<&str>) -> SessionKey {
     SessionKey { id: format!("\u{0}draft:{}", cwd.unwrap_or_default()), ..key.clone() }
 }
 
+
+/// How long the memory's config put on a host is named again: the host drops the files of
+/// runs after two days.
+const PLACED_MCP_FOR: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
+
+/// The composer is the field the system's input service writes into: the handler is handed
+/// to the window only while the composer has the focus (see `ui_kit::text_input`), so the
+/// other fields of the window keep taking their text from the keys.
+impl TextFieldView for Shell {
+    fn text_field(&mut self) -> &mut TextField {
+        &mut self.composer
+    }
+
+    fn text_field_multiline(&self) -> bool {
+        true
+    }
+
+    fn text_field_changed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.composer_typed(cx);
+    }
+}
+
 impl Shell {
     /// Where the turn of the open session is in `runs`: the one started from this view, or
     /// one of the same session.
@@ -629,11 +651,20 @@ impl Shell {
             cx.notify();
             return;
         };
+        // Its branch was merged or thrown away with its folder: the session is history.
+        if self.folder_gone(&summary.key, &cwd) {
+            self.status = Some(t("worktree.gone").to_owned());
+            cx.notify();
+            return;
+        }
         let session = (!summary.key.id.is_empty()).then(|| summary.key.id.clone());
         let ide = if ssh.is_none() { self.ide_of(&cwd) } else { None };
         // Claude Code on a host reaches Bowyer's memory through the window's tunnel.
         let mcp_config = if summary.key.harness == HarnessKind::Claude { self.turn_mcp_config(&summary.key.env, &cwd, cx) } else { None };
-        let mcp_config = mcp_config.map(live::McpConfig::Text);
+        let mcp_config = mcp_config.map(|text| match self.placed_mcp.get(&text).filter(|(_, at)| at.elapsed() < PLACED_MCP_FOR) {
+            Some((path, _)) => live::McpConfig::Placed(path.clone()),
+            None => live::McpConfig::Text(text),
+        });
         let mut spec = TurnSpec {
             harness: summary.key.harness.clone(),
             session,
@@ -741,9 +772,11 @@ impl Shell {
             // a slow host would freeze the window.
             Some(ssh) if files || spec.mcp_config.is_some() => {
                 self.uploading = true;
-                if files {
-                    self.status = Some(t("live.uploading").to_owned());
-                }
+                self.status = Some(t(if files { "live.uploading" } else { "live.starting_host" }).to_owned());
+                let placing = match &spec.mcp_config {
+                    Some(live::McpConfig::Text(text)) => Some(text.clone()),
+                    _ => None,
+                };
                 let task = cx.background_spawn(async move {
                     let mut out = Vec::new();
                     for a in attached {
@@ -762,8 +795,14 @@ impl Shell {
                     let uploaded = task.await;
                     this.update(cx, |this, cx| {
                         this.uploading = false;
+                        this.status = None;
                         match uploaded {
-                            Ok(spec) => this.start_turn_from(key, spec, backup, from_composer, base, cx),
+                            Ok(spec) => {
+                                if let (Some(text), Some(live::McpConfig::Placed(path))) = (placing, &spec.mcp_config) {
+                                    this.placed_mcp.insert(text, (path.clone(), std::time::Instant::now()));
+                                }
+                                this.start_turn_from(key, spec, backup, from_composer, base, cx)
+                            }
                             Err(error) => {
                                 if this.open.as_ref().is_some_and(|open| parked(&open.summary) == slot) {
                                     this.attachments.splice(0..0, backup);
@@ -869,52 +908,131 @@ impl Shell {
 
     /// What the open session's turn runs in the background, above the composer, each with
     /// how long it has run and a button that stops it.
+    /// The bar over the composer while the harness cannot reach its model and tries again:
+    /// without it a turn that waits looks frozen.
+    fn render_retry(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let live = self.live().filter(|live| !live.finished)?;
+        let Some((retry, since)) = live.retry.as_ref() else {
+            // Not a word for a while: the harness may think, run a long command, or hang.
+            if live.running_quietly_soon() {
+                self.repaint_after(std::time::Duration::from_secs(1), cx);
+            }
+            let quiet = live.quiet_for()?;
+            let text = t("live.quiet").replace("{harness}", live.spec.harness.label()).replace("{t}", &super::lasted(quiet));
+            return Some(bar(theme.text_muted, text, theme));
+        };
+        // The countdown moves.
+        self.repaint_after(std::time::Duration::from_secs(1), cx);
+        let left = retry.delay_ms.saturating_sub(since.elapsed().as_millis() as u64).div_ceil(1000);
+        // Nothing answered at all: the network, a proxy, the API's address.
+        let why = match retry.status {
+            Some(status) => format!("{} {status}", retry.error.replace('_', " ")),
+            None if retry.error == "unknown" => t("live.no_connection").to_owned(),
+            None => retry.error.replace('_', " "),
+        };
+        let attempt = if retry.max_retries > 0 { format!("{}/{}", retry.attempt, retry.max_retries) } else { retry.attempt.to_string() };
+        // Codex does not say how long it waits.
+        let when = if retry.delay_ms == 0 {
+            String::new()
+        } else if left > 0 {
+            t("live.retry_in").replace("{s}", &left.to_string())
+        } else {
+            t("live.retry_now").to_owned()
+        };
+        let text = t("live.retrying").replace("{why}", &why).replace("{attempt}", &attempt).replace("{when}", &when);
+        Some(bar(theme.warning_mark, text.trim_end().to_owned(), theme))
+    }
+
+    /// What the turn runs in the background, over the composer. Folded, it is one line of
+    /// the same height however many commands and agents come and go: a list that grew and
+    /// shrank with them moved the whole conversation up and down while it followed its end.
     fn render_background(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let live = self.live().filter(|live| !live.finished && !live.background.is_empty())?;
         // The times move: repaint every few seconds.
         self.repaint_after(std::time::Duration::from_secs(5), cx);
-        Some(
+        let count = live.background.len();
+        let open = self.background_open && count > 1;
+        let label_of = |task: &live::BackgroundTask| if task.description.is_empty() { task.id.clone() } else { task.description.clone() };
+        let age_of = |since: &std::time::Instant| {
+            let minutes = since.elapsed().as_secs() / 60;
+            if minutes == 0 { format!("{}s", since.elapsed().as_secs()) } else { format!("{minutes} min") }
+        };
+        let row = |id: ElementId| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(30.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .bg(theme.island_bg)
+                .border_1()
+                .border_color(theme.border)
+                .text_size(px(12.5))
+                .child(div().flex_none().size(px(6.)).rounded_full().bg(theme.accent))
+        };
+        let stop = |at: usize, id: String, cx: &mut Context<Self>| {
+            div()
+                .id(("background-stop", at))
+                .flex_none()
+                .px(px(6.))
+                .rounded(px(5.))
+                .text_color(theme.text_muted)
+                .hover(|style| style.bg(theme.hover).text_color(theme.error))
+                .child("×")
+                .tooltip(|_, cx| tooltip(t("live.background_stop"), None, cx))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_background(id.clone(), cx)))
+        };
+        let toggle = |this: &mut Self, cx: &mut Context<Self>| {
+            this.background_open = !this.background_open;
+            cx.notify();
+        };
+        let element = if count == 1 {
+            let (task, since) = &live.background[0];
+            row("background-one".into())
+                .child(div().flex_1().min_w_0().truncate().child(label_of(task)))
+                .child(div().flex_none().font_family(super::MONO).text_size(px(11.5)).text_color(theme.text_muted).child(age_of(since)))
+                .child(stop(0, task.id.clone(), cx))
+                .into_any_element()
+        } else if !open {
+            let names: Vec<String> = live.background.iter().map(|(task, _)| label_of(task)).collect();
+            row("background-folded".into())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.hover))
+                .child(div().flex_none().text_color(theme.text_muted).child(t("live.background").replace("{n}", &count.to_string())))
+                .child(div().flex_1().min_w_0().truncate().child(names.join(" · ")))
+                .child(div().flex_none().text_color(theme.text_muted).child("▾"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| toggle(this, cx)))
+                .into_any_element()
+        } else {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .mb(px(8.))
-                .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(t("live.background").replace("{n}", &live.background.len().to_string())))
-                .children(live.background.iter().enumerate().map(|(at, (task, since))| {
-                    let id = task.id.clone();
-                    let minutes = since.elapsed().as_secs() / 60;
-                    let age = if minutes == 0 { format!("{}s", since.elapsed().as_secs()) } else { format!("{minutes} min") };
-                    let label = if task.description.is_empty() { task.id.clone() } else { task.description.clone() };
+                .child(
                     div()
-                        .id(("background", at))
+                        .id("background-fold")
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(8.))
-                        .bg(theme.island_bg)
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_size(px(12.5))
-                        .child(div().flex_none().size(px(6.)).rounded_full().bg(theme.accent))
-                        .child(div().flex_1().min_w_0().truncate().child(label))
-                        .child(div().flex_none().font_family(super::MONO).text_size(px(11.5)).text_color(theme.text_muted).child(age))
-                        .child(
-                            div()
-                                .id(("background-stop", at))
-                                .flex_none()
-                                .px(px(6.))
-                                .rounded(px(5.))
-                                .text_color(theme.text_muted)
-                                .hover(|style| style.bg(theme.hover).text_color(theme.error))
-                                .child("×")
-                                .tooltip(|_, cx| tooltip(t("live.background_stop"), None, cx))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_background(id.clone(), cx))),
-                        )
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .hover(|style| style.text_color(theme.text))
+                        .child(t("live.background").replace("{n}", &count.to_string()))
+                        .child("▴")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| toggle(this, cx))),
+                )
+                .children(live.background.iter().enumerate().map(|(at, (task, since))| {
+                    row(("background", at).into())
+                        .child(div().flex_1().min_w_0().truncate().child(label_of(task)))
+                        .child(div().flex_none().font_family(super::MONO).text_size(px(11.5)).text_color(theme.text_muted).child(age_of(since)))
+                        .child(stop(at, task.id.clone(), cx))
                 }))
-                .into_any_element(),
-        )
+                .into_any_element()
+        };
+        Some(div().mb(px(8.)).child(element).into_any_element())
     }
 
     /// A prompt sent while the open session's turn runs: it waits for the end of the turn,
@@ -1083,6 +1201,8 @@ impl Shell {
             finished: false,
             error: None,
             stderr: String::new(),
+            retry: None,
+            heard_at: std::time::Instant::now(),
         });
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -1274,7 +1394,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .min_w_0()
-                    .children(text_field_children(field, theme.text, theme.over_accent, theme.selection, theme.caret, 14., focused))
+                    .children(text_field_children(field, theme.text, theme.text, super::text_selection(theme), theme.caret, 14., focused))
                     .into_any_element(),
                 _ => div().text_color(theme.text_muted).child(t("ask.own")).into_any_element(),
             })
@@ -1290,8 +1410,7 @@ impl Shell {
             return None;
         }
         let harness = self.open.as_ref().map(|open| open.summary.key.harness.label()).unwrap_or("");
-        Some(
-            div()
+        Some(IntoElement::into_any_element(div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
@@ -1419,9 +1538,7 @@ impl Shell {
                         .children(questions)
                         .children(own)
                         .child(div().flex().flex_wrap().gap(px(6.)).children(send).children(buttons))
-                })),
-        )
-        .map(IntoElement::into_any_element)
+                }))))
     }
 
     pub(super) fn stop_live(&mut self, cx: &mut Context<Self>) {
@@ -1443,6 +1560,7 @@ impl Shell {
         // Whether the conversation on screen is this run's session.
         let shown = self.live_ix() == Some(ix);
         let live = &mut self.runs[ix];
+        live.heard_at = std::time::Instant::now();
         match event {
             LiveEvent::Session(id) => {
                 live.key.id = id.clone();
@@ -1474,6 +1592,7 @@ impl Shell {
                 }
             }
             LiveEvent::Stderr(text) => live.stderr = text,
+            LiveEvent::Retrying(retry) => live.retry = retry.map(|retry| (retry, std::time::Instant::now())),
             LiveEvent::Resting(now) => live.resting = now,
             LiveEvent::Background(tasks) => {
                 let known = std::mem::take(&mut live.background);
@@ -1498,6 +1617,7 @@ impl Shell {
             }
             LiveEvent::Finished { ok, error } => {
                 live.finished = true;
+                live.retry = None;
                 // Questions left open are cancelled with their senders.
                 live.asks.clear();
                 live.error = if ok { None } else { error.or_else(|| Some(live.stderr.clone())) };
@@ -1575,7 +1695,10 @@ impl Shell {
             return;
         }
         let stroke = &event.keystroke;
-        if stroke.key == "enter" && !stroke.modifiers.shift && !stroke.modifiers.alt {
+        // While the input service has a reading open, Enter picks a candidate and Escape
+        // drops the reading: neither belongs to the message or to the run.
+        let composing = self.composer.composing();
+        if stroke.key == "enter" && !stroke.modifiers.shift && !stroke.modifiers.alt && !composing {
             if let Some(command) = composer::Command::parse(&self.composer.text) {
                 self.composer = TextField::from_text("");
                 self.completion = None;
@@ -1592,20 +1715,27 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
-        if stroke.key == "escape" && self.live_running() {
+        if stroke.key == "escape" && self.live_running() && !composing {
             self.stop_live(cx);
             cx.stop_propagation();
             return;
         }
-        if self.composer.key_with_clipboard(event, true, cx) {
-            // Typing at the end of a text taller than the field keeps the end in view.
-            if self.composer.caret() == self.composer.text.len() {
-                self.composer_scroll.scroll_to_bottom();
-            }
-            self.update_completion(cx);
-            cx.notify();
+        // The printable keys are left to the system's input service, which sends them as
+        // text to `TextFieldView::text_field` below; see `ui_kit::text_input`.
+        if self.composer.key_as_text_input(event, true, cx) {
+            self.composer_typed(cx);
             cx.stop_propagation();
         }
+    }
+
+    /// Catches up with a change of the composer, whichever way it came in.
+    fn composer_typed(&mut self, cx: &mut Context<Self>) {
+        // Typing at the end of a text taller than the field keeps the end in view.
+        if self.composer.caret() == self.composer.text.len() {
+            self.composer_scroll.scroll_to_bottom();
+        }
+        self.update_completion(cx);
+        cx.notify();
     }
 
     pub(super) fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1642,15 +1772,22 @@ impl Shell {
                 this.child(div().text_color(theme.text_muted).child(placeholder))
             })
             .when(!self.composer.text.is_empty() || focused, |this| {
-                let (text, layout) = text_field_wrapped(&self.composer, theme.text, theme.over_accent, theme.selection, theme.caret, 20., focused);
+                let (text, layout) = text_field_wrapped(&self.composer, theme.text, theme.text, super::text_selection(&theme), theme.caret, 20., focused);
                 let move_layout = layout.clone();
+                // What lets Japanese, Chinese and Korean be typed here: the window learns
+                // which field the system's input service writes into, and where its list of
+                // candidates goes. It has to be handed over while painting, so this is a
+                // canvas over the text.
+                let input = text_input(&self.composer_focus, cx.entity(), Some(layout.clone()));
                 // The mouse places the caret and selects: a click, Shift+click, a double
                 // click for a word, a triple one for the line, and a drag.
                 this.child(
                     div()
                         .id("composer-input")
+                        .relative()
                         .cursor_text()
                         .child(text)
+                        .child(input)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1785,6 +1922,7 @@ impl Shell {
         let background = self.render_background(&theme, cx);
         let branch = self.render_branch_bar(&theme, cx);
         let failed = self.render_failed_turn(&theme, cx);
+        let retry = self.render_retry(&theme, cx);
         div()
             .id("composer-area")
             .flex_none()
@@ -1792,6 +1930,7 @@ impl Shell {
             .border_t_1()
             .border_color(theme.border)
             .children(asks)
+            .children(retry)
             .children(failed)
             .children(branch)
             .children(background)
@@ -2056,4 +2195,23 @@ mod tests {
         assert_eq!(history_model(&HarnessKind::Codex, "gpt-5.5-codex").as_deref(), Some("gpt-5.5-codex"));
         assert_eq!(history_model(&HarnessKind::Codex, " "), None);
     }
+}
+
+/// A line over the composer about the state of the turn, with a dot of its colour.
+fn bar(color: Hsla, text: String, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .mb(px(8.))
+        .px(px(12.))
+        .py(px(7.))
+        .rounded(px(8.))
+        .bg(theme.island_bg)
+        .border_1()
+        .border_color(color)
+        .text_size(px(12.5))
+        .child(div().flex_none().size(px(8.)).rounded_full().bg(color))
+        .child(div().flex_1().min_w_0().truncate().text_color(theme.text_secondary).child(text))
+        .into_any_element()
 }

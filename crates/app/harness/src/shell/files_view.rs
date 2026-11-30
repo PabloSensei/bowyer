@@ -70,6 +70,7 @@ impl FilesState {
     }
 }
 
+#[allow(clippy::type_complexity)]
 pub(super) enum PreviewBody {
     Loading,
     Text { lines: Arc<Vec<SharedString>>, spans: Option<Arc<Vec<Vec<(std::ops::Range<usize>, highlight::Kind)>>>>, truncated: bool },

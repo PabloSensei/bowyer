@@ -340,7 +340,7 @@ impl Shell {
     fn settings_appearance(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let current = theme.id();
         let themes = self.catalog.library().themes();
-        let list = div().flex().flex_col().gap(px(2.)).children(themes.into_iter().enumerate().map(|(ix, item)| {
+        let list = div().flex().flex_col().gap(px(2.)).children(themes.iter().enumerate().map(|(ix, item)| {
             let chosen = item.id == current;
             let id = item.id.clone();
             div()

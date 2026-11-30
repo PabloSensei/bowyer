@@ -64,6 +64,7 @@ fn main() {
             Some(LiveEvent::Background(tasks)) => {
                 println!("{:>6}ms background {:?}", started.elapsed().as_millis(), tasks.iter().map(|task| task.description.as_str()).collect::<Vec<_>>())
             }
+            Some(LiveEvent::Retrying(retry)) => println!("{:>6}ms retrying {retry:?}", started.elapsed().as_millis()),
             Some(LiveEvent::Heard) => println!("{:>6}ms heard", started.elapsed().as_millis()),
             Some(LiveEvent::Permission(ask)) => {
                 let wanted = std::env::var("BOWYER_ANSWER").unwrap_or_else(|_| "allow_once".into());

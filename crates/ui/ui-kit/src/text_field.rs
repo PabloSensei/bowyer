@@ -19,6 +19,9 @@ pub struct TextField {
     redo: Vec<Snapshot>,
     /// The kind of the last edit: typing and deleting in a row undo together.
     last_edit: Option<EditKind>,
+    /// The bytes of the text the input service has put in but not confirmed: the reading an
+    /// IME is composing. `None` while no composition is open. See [`TextField::input_mark`].
+    marked: Option<Range<usize>>,
 }
 
 /// The text, caret and anchor of a field at one moment.
@@ -80,6 +83,7 @@ impl TextField {
         self.caret = snapshot.caret.min(self.text.len());
         self.anchor = snapshot.anchor.min(self.text.len());
         self.last_edit = None;
+        self.marked = None;
         now
     }
 
@@ -107,6 +111,7 @@ impl TextField {
     pub fn select_to(&mut self, caret: usize) {
         self.caret = self.boundary(caret);
         self.last_edit = None;
+        self.marked = None;
     }
 
     /// Selects the word around `at`, or the one character there when it is no word.
@@ -126,6 +131,7 @@ impl TextField {
         self.anchor = self.boundary(anchor);
         self.caret = self.boundary(caret);
         self.last_edit = None;
+        self.marked = None;
     }
 
     pub fn caret(&self) -> usize {
@@ -137,6 +143,7 @@ impl TextField {
         self.caret = caret;
         self.anchor = caret;
         self.last_edit = None;
+        self.marked = None;
     }
 
     pub fn selection(&self) -> Range<usize> {
@@ -154,6 +161,7 @@ impl TextField {
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.caret = self.text.len();
+        self.marked = None;
     }
 
     /// Replaces the selection, or puts `text` at the caret, and leaves the caret after it.
@@ -174,6 +182,7 @@ impl TextField {
     }
 
     fn insert(&mut self, text: &str) {
+        self.marked = None;
         let range = self.selection();
         self.text.replace_range(range.clone(), text);
         self.caret = range.start + text.len();
@@ -194,6 +203,7 @@ impl TextField {
         } else {
             self.previous_boundary(self.caret)
         };
+        self.marked = None;
         self.text.replace_range(start..self.caret, "");
         self.caret = start;
         self.anchor = start;
@@ -213,6 +223,7 @@ impl TextField {
         } else {
             self.next_boundary(self.caret)
         };
+        self.marked = None;
         self.text.replace_range(self.caret..end, "");
         self.anchor = self.caret;
     }
@@ -221,6 +232,7 @@ impl TextField {
         if !self.has_selection() {
             return false;
         }
+        self.marked = None;
         let range = self.selection();
         self.text.replace_range(range.clone(), "");
         self.caret = range.start;
@@ -299,6 +311,7 @@ impl TextField {
         }
         self.caret = to;
         self.last_edit = None;
+        self.marked = None;
     }
 
     fn move_left(&mut self, word: bool, shift: bool) {
@@ -343,6 +356,12 @@ impl TextField {
     /// Clipboard keys are in [`TextField::key_with_clipboard`]. Returns whether the key
     /// was taken.
     pub fn key(&mut self, event: &KeyDownEvent, multiline: bool) -> bool {
+        self.keys(event, multiline, false)
+    }
+
+    /// `text_input` is for a field an input handler drives (see [`crate::text_input`]): the
+    /// printable keys are left to the platform, which sends them as text.
+    fn keys(&mut self, event: &KeyDownEvent, multiline: bool, text_input: bool) -> bool {
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
         let primary = modifiers.control || modifiers.platform;
@@ -383,6 +402,14 @@ impl TextField {
                 let Some(text) = &stroke.key_char else {
                     return false;
                 };
+                // The platform sends every printable key of a field with an input handler to
+                // [`TextField::input_replace`] as well. Taking it here too would double the
+                // character on Windows, where it comes whether or not the key was taken, and
+                // would keep it from the IME on macOS and Linux, which ask the input handler
+                // only about the keys no one took.
+                if text_input {
+                    return false;
+                }
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
                 if text.is_empty() || text.chars().any(char::is_control) && !multiline {
                     return false;
@@ -411,6 +438,29 @@ impl TextField {
         event: &KeyDownEvent,
         multiline: bool,
         cx: &mut App,
+    ) -> bool {
+        self.clipboard_keys(event, multiline, cx, false)
+    }
+
+    /// [`TextField::key_with_clipboard`] for a field whose text the platform's input service
+    /// puts in, through a handler the window was handed (see [`crate::text_input`]). The
+    /// printable keys are left to that service, so what is typed goes in once; the editing
+    /// keys, the shift keys and the clipboard work as they do everywhere else.
+    pub fn key_as_text_input(
+        &mut self,
+        event: &KeyDownEvent,
+        multiline: bool,
+        cx: &mut App,
+    ) -> bool {
+        self.clipboard_keys(event, multiline, cx, true)
+    }
+
+    fn clipboard_keys(
+        &mut self,
+        event: &KeyDownEvent,
+        multiline: bool,
+        cx: &mut App,
+        text_input: bool,
     ) -> bool {
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
@@ -446,7 +496,162 @@ impl TextField {
                 _ => {}
             }
         }
-        self.key(event, multiline)
+        self.keys(event, multiline, text_input)
+    }
+
+    // The platform's input service: an IME composing Japanese, Chinese or Korean, a
+    // handwriting panel, and on Windows ordinary typing as well. It speaks offsets in UTF-16
+    // code units into the whole text, while a field keeps bytes of UTF-8, so every offset
+    // that crosses the border is converted. A handler handed to the window calls these; see
+    // [`crate::text_input`].
+
+    /// The whole text in UTF-16 code units.
+    pub fn utf16_len(&self) -> usize {
+        self.text.encode_utf16().count()
+    }
+
+    /// The UTF-16 offset of a byte. A byte inside a character counts as its end, so no half
+    /// of a surrogate pair can come out of this.
+    pub fn byte_to_utf16(&self, byte: usize) -> usize {
+        utf16_of_byte(&self.text, byte)
+    }
+
+    /// The byte at a UTF-16 offset, which is the end of the character the offset falls
+    /// inside: the two halves of a surrogate pair share one range of bytes.
+    pub fn utf16_to_byte(&self, units: usize) -> usize {
+        byte_of_utf16(&self.text, units)
+    }
+
+    /// The bytes of the text the input service has put in but not confirmed, while a
+    /// composition is open. [`text_field_wrapped`] draws them underlined.
+    pub fn marked(&self) -> Option<Range<usize>> {
+        self.marked.clone().map(|range| self.clamped(range))
+    }
+
+    /// [`TextField::marked`] in UTF-16 code units, for the platform.
+    pub fn marked_utf16(&self) -> Option<Range<usize>> {
+        self.marked().map(|range| self.byte_to_utf16(range.start)..self.byte_to_utf16(range.end))
+    }
+
+    /// Whether the input service has a composition open in this field.
+    pub fn composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
+    /// The selection in UTF-16 code units, for the platform.
+    pub fn selection_utf16(&self) -> Range<usize> {
+        let selection = self.selection();
+        self.byte_to_utf16(selection.start)..self.byte_to_utf16(selection.end)
+    }
+
+    /// Whether the caret is at the start of the selection rather than at its end.
+    pub fn selection_reversed(&self) -> bool {
+        self.caret < self.anchor
+    }
+
+    /// The text of a UTF-16 range and the range it really covers. The platform asks for this
+    /// to read the words around a composition.
+    pub fn input_text(&self, range_utf16: Range<usize>) -> Option<(String, Range<usize>)> {
+        let start = self.utf16_to_byte(range_utf16.start);
+        let end = self.utf16_to_byte(range_utf16.end).max(start);
+        let text = self.text.get(start..end)?.to_owned();
+        Some((text, self.byte_to_utf16(start)..self.byte_to_utf16(end)))
+    }
+
+    /// Confirmed text from the input service: an IME committing what was chosen, and on
+    /// Windows every printable key. `range_utf16` is what it replaces; `None` means the open
+    /// composition, or the selection when none is open.
+    ///
+    /// A run of this is one step of undo, as typing on the keys is, and a composition is one
+    /// step counted from where it opened.
+    pub fn input_replace(&mut self, range_utf16: Option<Range<usize>>, text: &str, multiline: bool) {
+        let text = clean_input(text, multiline);
+        // An IME that ends a composition with nothing in it sends an empty replacement of no
+        // range; with no composition open that must not eat the selection.
+        if text.is_empty() && range_utf16.is_none() && self.marked.is_none() {
+            return;
+        }
+        let range = self.input_range(range_utf16);
+        let composing = self.marked.take().is_some();
+        self.anchor = range.start;
+        self.caret = range.end;
+        if composing {
+            // The step of undo was taken when the composition opened.
+            self.redo.clear();
+            self.insert(&text);
+            self.last_edit = None;
+        } else {
+            self.type_text(&text);
+        }
+    }
+
+    /// Unconfirmed text from the input service: the reading an IME is composing, which the
+    /// field holds and shows underlined until it is confirmed. `range_utf16` is what it
+    /// replaces, `None` being the open composition or else the selection, and
+    /// `selected_utf16` where the caret goes inside `text`, in UTF-16 units of `text`.
+    ///
+    /// An empty `text` closes the composition and leaves nothing behind.
+    pub fn input_mark(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        selected_utf16: Option<Range<usize>>,
+        multiline: bool,
+    ) {
+        let text = clean_input(text, multiline);
+        let range = self.input_range(range_utf16);
+        if self.marked.is_none() {
+            // The whole composition undoes in one step, back to the text and the selection it
+            // opened over.
+            self.anchor = range.start;
+            self.caret = range.end;
+            self.record(EditKind::Other);
+        } else {
+            self.redo.clear();
+        }
+        self.text.replace_range(range.clone(), &text);
+        let end = range.start + text.len();
+        self.marked = (!text.is_empty()).then_some(range.start..end);
+        let (anchor, caret) = match selected_utf16 {
+            Some(selected) => (
+                range.start + byte_of_utf16(&text, selected.start),
+                range.start + byte_of_utf16(&text, selected.end),
+            ),
+            None => (end, end),
+        };
+        self.anchor = self.boundary(anchor);
+        self.caret = self.boundary(caret);
+        self.last_edit = None;
+    }
+
+    /// The composition ends and what it put in stays, confirmed: the platform's `unmarkText`.
+    /// An IME that throws a composition away empties it through [`TextField::input_replace`]
+    /// instead, so nothing unconfirmed is left either way.
+    pub fn input_unmark(&mut self) {
+        self.marked = None;
+        self.last_edit = None;
+    }
+
+    /// The bytes an input service means: the range it named, or else the open composition, or
+    /// else the selection.
+    fn input_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
+        match range_utf16 {
+            Some(range) => {
+                let start = self.utf16_to_byte(range.start);
+                start..self.utf16_to_byte(range.end).max(start)
+            }
+            None => self
+                .marked
+                .clone()
+                .map(|range| self.clamped(range))
+                .unwrap_or_else(|| self.selection()),
+        }
+    }
+
+    /// A range inside the text, on character boundaries and the right way round.
+    fn clamped(&self, range: Range<usize>) -> Range<usize> {
+        let start = self.boundary(range.start);
+        start..self.boundary(range.end).max(start)
     }
 
     fn vertical(&mut self, step: isize, shift: bool) {
@@ -473,6 +678,39 @@ impl TextField {
         }
         self.move_to(to, shift);
     }
+}
+
+/// The text an input service sent, as a field can hold it: the line endings of the platform
+/// become `\n`, and a control character that is no new line goes away. A one-line field
+/// keeps no new lines either.
+fn clean_input(text: &str, multiline: bool) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|character| !character.is_control() || (multiline && *character == '\n'))
+        .collect()
+}
+
+/// The UTF-16 offset of a byte of `text`. A byte inside a character counts as its end.
+fn utf16_of_byte(text: &str, byte: usize) -> usize {
+    let mut byte = byte.min(text.len());
+    while !text.is_char_boundary(byte) {
+        byte += 1;
+    }
+    text[..byte].encode_utf16().count()
+}
+
+/// The byte of `text` at a UTF-16 offset: the end of the character the offset falls inside,
+/// so an offset between the halves of a surrogate pair lands after the pair.
+fn byte_of_utf16(text: &str, units: usize) -> usize {
+    let mut seen = 0;
+    for (byte, character) in text.char_indices() {
+        if seen >= units {
+            return byte;
+        }
+        seen += character.len_utf16();
+    }
+    text.len()
 }
 
 /// The parts of a field for drawing: its text split at the selection, with the caret bar
@@ -634,7 +872,17 @@ pub fn text_field_wrapped(
     show_caret: bool,
 ) -> (AnyElement, TextLayout) {
     let selection = field.selection();
-    let highlights = if selection.is_empty() {
+    // While a composition is open the underline under it is the only mark: the selection the
+    // IME keeps inside the reading would overlap it, and the caret shows it anyway.
+    let highlights = if let Some(marked) = field.marked() {
+        vec![(
+            marked,
+            HighlightStyle {
+                underline: Some(UnderlineStyle { thickness: px(1.), color: Some(text_color), wavy: false }),
+                ..Default::default()
+            },
+        )]
+    } else if selection.is_empty() {
         Vec::new()
     } else {
         vec![(
@@ -1043,6 +1291,159 @@ mod tests {
         assert_eq!(field.selected_text(), "say");
         field.select_line_at(field.text.len() - 1);
         assert_eq!(field.selected_text(), "next line");
+    }
+
+    // The platform's input service. The calls below are the ones the platform makes, in the
+    // order it makes them: `vendor/gpui-pre-windows/src/events.rs` composes with `input_mark`
+    // on every `WM_IME_COMPOSITION` and confirms with `input_replace`.
+
+    #[test]
+    fn a_composition_grows_in_place_and_the_commit_confirms_it() {
+        let mut field = TextField::from_text("");
+        field.input_mark(None, "n", None, true);
+        assert_eq!(field.text, "n");
+        assert_eq!(field.marked(), Some(0..1), "the reading is in, unconfirmed");
+        field.input_mark(None, "に", None, true);
+        assert_eq!(field.text, "に", "a new reading replaces the one before it");
+        assert_eq!(field.marked(), Some(0..3));
+        field.input_mark(None, "にほん", None, true);
+        assert_eq!(field.text, "にほん");
+        assert_eq!(field.marked_utf16(), Some(0..3), "three units, nine bytes");
+        // The IME keeps the caret inside the reading, in UTF-16 units of the reading.
+        field.input_mark(None, "にほん", Some(1..1), true);
+        assert_eq!(field.caret(), 3);
+        // Picking a candidate confirms it.
+        field.input_replace(None, "日本", true);
+        assert_eq!(field.text, "日本");
+        assert_eq!(field.marked(), None);
+        assert!(!field.composing());
+        assert_eq!(field.caret(), field.text.len());
+    }
+
+    #[test]
+    fn a_thrown_away_composition_leaves_nothing_and_unmark_confirms_what_is_there() {
+        // The Windows way: `WM_IME_COMPOSITION` with no composition string at all.
+        let mut field = TextField::from_text("ab");
+        field.input_mark(None, "に", None, true);
+        assert_eq!(field.text, "abに");
+        field.input_replace(None, "", true);
+        assert_eq!(field.text, "ab", "nothing unconfirmed is left");
+        assert!(!field.composing());
+        // The Linux way: the marked range emptied by name.
+        field.input_mark(None, "ほ", None, true);
+        let marked = field.marked_utf16().expect("a composition is open");
+        field.input_replace(Some(marked), "", true);
+        assert_eq!(field.text, "ab");
+        assert!(!field.composing());
+        // An empty composition closes itself too.
+        field.input_mark(None, "ん", None, true);
+        field.input_mark(None, "", None, true);
+        assert_eq!(field.text, "ab");
+        assert!(!field.composing());
+        // `unmarkText` means the opposite: the composition ends and its text stays.
+        field.input_mark(None, "ん", None, true);
+        field.input_unmark();
+        assert_eq!(field.text, "abん");
+        assert!(!field.composing());
+        assert_eq!(field.marked(), None);
+        // With no composition open, an empty replacement must not eat the selection.
+        field.select_all();
+        field.input_replace(None, "", true);
+        assert_eq!(field.text, "abん");
+        assert_eq!(field.selected_text(), "abん");
+    }
+
+    #[test]
+    fn typing_through_the_input_service_goes_in_once() {
+        let mut field = TextField::from_text("");
+        // Windows sends the key and then the character: the key must leave the text to the
+        // character, or every letter would go in twice.
+        assert!(
+            !field.keys(&press("a", Some("a"), Modifiers::default()), false, true),
+            "a printable key is left to the input service"
+        );
+        assert_eq!(field.text, "");
+        field.input_replace(None, "a", false);
+        field.input_replace(None, "b", false);
+        assert_eq!(field.text, "ab");
+        assert_eq!(field.caret(), 2);
+        // The editing keys stay on the key path.
+        assert!(field.keys(&press("backspace", None, Modifiers::default()), false, true));
+        assert_eq!(field.text, "a");
+        assert!(field.keys(&press("a", Some("a"), control()), false, true));
+        assert_eq!(field.selected_text(), "a");
+        // A run of typed characters is one step of undo, as on the key path.
+        let mut field = TextField::from_text("");
+        field.input_replace(None, "h", false);
+        field.input_replace(None, "i", false);
+        assert!(field.undo());
+        assert_eq!(field.text, "");
+        // A one-line field takes no new line from the service.
+        let mut field = TextField::from_text("");
+        field.input_replace(None, "one\ntwo", false);
+        assert_eq!(field.text, "onetwo");
+        let mut field = TextField::from_text("");
+        field.input_replace(None, "one\r\ntwo", true);
+        assert_eq!(field.text, "one\ntwo");
+    }
+
+    #[test]
+    fn utf16_offsets_count_the_halves_of_a_surrogate_pair() {
+        let field = TextField::from_text("a😀b");
+        assert_eq!(field.text.len(), 6, "one, four and one bytes");
+        assert_eq!(field.utf16_len(), 4, "one, two and one units");
+        assert_eq!(field.byte_to_utf16(1), 1);
+        assert_eq!(field.byte_to_utf16(5), 3, "after the emoji");
+        assert_eq!(field.byte_to_utf16(3), 3, "inside it counts as its end");
+        assert_eq!(field.utf16_to_byte(1), 1);
+        assert_eq!(field.utf16_to_byte(3), 5);
+        assert_eq!(field.utf16_to_byte(2), 5, "between the halves lands after the pair");
+        assert_eq!(field.utf16_to_byte(99), 6, "past the end is the end");
+        assert_eq!(field.input_text(1..3), Some(("😀".to_owned(), 1..3)));
+        // The platform names the emoji by its UTF-16 range and replaces it.
+        let mut field = TextField::from_text("a😀b");
+        field.input_replace(Some(1..3), "x", false);
+        assert_eq!(field.text, "axb");
+        // A composition after an emoji reports UTF-16 offsets counted past it.
+        let mut field = TextField::from_text("😀");
+        field.set_caret(field.text.len());
+        field.input_mark(None, "に", None, false);
+        assert_eq!(field.marked_utf16(), Some(2..3));
+        assert_eq!(field.selection_utf16(), 3..3);
+    }
+
+    #[test]
+    fn a_composition_over_a_selection_replaces_it_and_undoes_in_one_step() {
+        let mut field = TextField::from_text("hello world");
+        field.set_caret(6);
+        field.select_to(11);
+        assert_eq!(field.selected_text(), "world");
+        field.input_mark(None, "せ", None, true);
+        assert_eq!(field.text, "hello せ", "the reading took the place of the selection");
+        assert_eq!(field.marked(), Some(6..9));
+        field.input_mark(None, "せかい", None, true);
+        assert_eq!(field.text, "hello せかい");
+        field.input_replace(None, "世界", true);
+        assert_eq!(field.text, "hello 世界");
+        assert!(!field.composing());
+        // The whole composition is one step: back to the text and the selection it took.
+        assert!(field.undo());
+        assert_eq!(field.text, "hello world");
+        assert_eq!(field.selected_text(), "world");
+    }
+
+    #[test]
+    fn an_edit_of_its_own_ends_a_composition() {
+        let mut field = TextField::from_text("");
+        field.input_mark(None, "に", None, true);
+        field.backspace(false);
+        assert!(!field.composing(), "backspace confirms or drops it, nothing stays marked");
+        field.input_mark(None, "に", None, true);
+        field.insert_text("x");
+        assert!(!field.composing());
+        field.input_mark(None, "に", None, true);
+        field.set_caret(0);
+        assert!(!field.composing());
     }
 
     #[test]

@@ -456,6 +456,7 @@ impl Highlighter {
 }
 
 /// Every line of `lines` coloured, or nothing for a language this file does not know.
+#[allow(clippy::type_complexity)]
 pub fn highlight_lines<S: AsRef<str>>(name: &str, lines: &[S]) -> Option<Vec<Vec<(Range<usize>, Kind)>>> {
     let lang = lang_for(name)?;
     let mut highlighter = Highlighter::new(lang);

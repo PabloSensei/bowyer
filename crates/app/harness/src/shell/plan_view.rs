@@ -67,7 +67,7 @@ impl Shell {
         let Some(account) = self.open_account() else { return };
         let wait = if soon { AGAIN_MS } else { STALE_MS };
         let now = now_ms();
-        if account.1 == HarnessKind::Claude {
+        if account.1 == HarnessKind::Claude || (account.1 == HarnessKind::Antigravity && self.agy_answers_usage(&account.0, cx)) {
             let state = self.plans.entry(account.clone()).or_default();
             if !state.busy && now - state.at_ms >= wait {
                 state.busy = true;
@@ -130,6 +130,22 @@ impl Shell {
         Some(parts.join(" · "))
     }
 
+    /// Whether `agy` on this machine answers `/usage` itself: an older one would send it to
+    /// the model, so until its version is known it is not asked, and an old one shows why.
+    fn agy_answers_usage(&mut self, env: &EnvId, cx: &mut Context<Self>) -> bool {
+        let Some(version) = self.harness_versions.version(env, &HarnessKind::Antigravity).map(str::to_owned) else {
+            self.want_versions(env, false, cx);
+            return false;
+        };
+        let since = live::usage::ANTIGRAVITY_SINCE;
+        if version == since || update::harness::is_newer(&version, since) {
+            return true;
+        }
+        let state = self.plans.entry((env.clone(), HarnessKind::Antigravity)).or_default();
+        state.plan = Some(Plan::Unknown(t("plan.agy_old").replace("{version}", &version).replace("{since}", since)));
+        false
+    }
+
     fn probe_plan(&mut self, account: Account, cx: &mut Context<Self>) {
         let Some(env) = self.env_for(&account.0) else {
             self.plans.remove(&account);
@@ -139,11 +155,21 @@ impl Shell {
         // An empty folder of the user's own: no project settings, no hooks of a project. A
         // host's is made by the command itself.
         let own = self.cache_dir.join("usage");
+        let harness = account.1.clone();
         let task = cx.background_spawn(async move {
             let folder = local.then(|| {
                 let _ = std::fs::create_dir_all(&own);
                 own.to_string_lossy().into_owned()
             });
+            if harness == HarnessKind::Antigravity {
+                // Started without a shell here: a shell could turn "/usage" into a path.
+                let (program, args) = live::usage::antigravity_command(local);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                return match env.run(&program, &args, folder.as_deref()) {
+                    Ok(output) => (live::usage::parse_antigravity(&output), None),
+                    Err(error) => (Plan::Unknown(model::shorten(&error.to_string(), 200)), None),
+                };
+            }
             let request = live::usage::claude_request();
             let (program, args) = live::usage::claude_command(local);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -239,7 +265,7 @@ impl Shell {
         let plan = self.plans.get(&account);
         let month = self.months.get(&account);
         let body: AnyElement = match account.1 {
-            HarnessKind::Claude => match plan.and_then(|state| state.plan.as_ref()) {
+            HarnessKind::Claude | HarnessKind::Antigravity => match plan.and_then(|state| state.plan.as_ref()) {
                 None => muted(t("loading"), &theme),
                 Some(Plan::Unknown(error)) => div()
                     .flex()
@@ -258,7 +284,8 @@ impl Shell {
                         .children(name.as_ref().map(|name| muted(t("plan.subscription").replace("{name}", &capitalized(name)), &theme)))
                         .children(windows.iter().map(|window| {
                             let label = match (window.kind, &window.model) {
-                                (WindowKind::FiveHours, _) => t("plan.five_hours").to_owned(),
+                                (WindowKind::FiveHours, None) => t("plan.five_hours").to_owned(),
+                                (WindowKind::FiveHours, Some(model)) => format!("{} · {model}", t("plan.five_hours")),
                                 (WindowKind::Week, None) => t("plan.week").to_owned(),
                                 (WindowKind::Week, Some(model)) => format!("{} · {model}", t("plan.week")),
                             };

@@ -23,13 +23,32 @@ pub const CLAUDE_ARGS: [&str; 10] = [
 /// shim runs its script with node), run in a folder of the caller's; on a host a login
 /// shell, whose PATH has the harness, in [`HOST_FOLDER`].
 pub fn claude_command(local: bool) -> (String, Vec<String>) {
-    let args = CLAUDE_ARGS.iter().map(|arg| (*arg).to_owned());
+    command("claude", &CLAUDE_ARGS, local)
+}
+
+/// `agy` answers its read-only slash commands in print mode itself, with no model call and
+/// no conversation saved: `/usage` gives the account's quota groups.
+pub const ANTIGRAVITY_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
+
+/// The first `agy` that answers `/usage` in print mode (its changelog, 1.1.11). An older one
+/// would send "/usage" to the model as a prompt: it is not asked.
+pub const ANTIGRAVITY_SINCE: &str = "1.1.11";
+
+/// The program and arguments that ask Antigravity, as [`claude_command`]. The process is
+/// started without a shell on this computer: a shell such as Git Bash would turn "/usage"
+/// into a path, and `agy` would send that to the model.
+pub fn antigravity_command(local: bool) -> (String, Vec<String>) {
+    command("agy", &ANTIGRAVITY_ARGS, local)
+}
+
+fn command(name: &str, args: &[&str], local: bool) -> (String, Vec<String>) {
+    let args = args.iter().map(|arg| (*arg).to_owned());
     if local {
-        let (program, prefix) = crate::resolve_program("claude").unwrap_or_else(|| ("claude".into(), Vec::new()));
+        let (program, prefix) = crate::resolve_program(name).unwrap_or_else(|| (name.into(), Vec::new()));
         (program.to_string_lossy().into_owned(), prefix.into_iter().chain(args).collect())
     } else {
         // The arguments are plain words: no quoting needed inside the login shell.
-        let line = std::iter::once("claude".to_owned()).chain(args).collect::<Vec<_>>().join(" ");
+        let line = std::iter::once(name.to_owned()).chain(args).collect::<Vec<_>>().join(" ");
         let script = format!("umask 077; d=\"$HOME/{HOST_FOLDER}\"; mkdir -p \"$d\" && cd \"$d\" && exec \"${{SHELL:-sh}}\" -lc \"$1\"");
         ("sh".into(), vec!["-c".into(), script, "sh".into(), line])
     }
@@ -236,9 +255,106 @@ fn spend(limits: &Value) -> Option<Spend> {
     Some(Spend { used, limit, currency })
 }
 
+/// Reads `agy`'s answer to [`ANTIGRAVITY_ARGS`]: a JSON object whose `command.data.groups`
+/// each hold models that share a five-hour and a weekly limit (`buckets` with `window`
+/// "5h" or "weekly", `remaining_fraction`, `reset_time`; a limit not started yet resets at
+/// 1970). Its `response` has the same as lines of tab-separated text: group, limit, the
+/// share remaining, the reset.
+pub fn parse_antigravity(output: &str) -> Plan {
+    let Some(answer) = output.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()).find(|value| value.get("status").is_some()) else {
+        return Plan::Unknown(model::shorten(output.trim(), 200));
+    };
+    if answer.get("num_turns").and_then(Value::as_u64).is_some_and(|turns| turns > 0) {
+        return Plan::Unknown("agy answered /usage with the model: it is too old for this".into());
+    }
+    let response = answer.get("response").and_then(Value::as_str).unwrap_or("").trim();
+    if answer.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+        return Plan::Unknown(model::shorten(if response.is_empty() { "agy did not answer /usage" } else { response }, 200));
+    }
+    let reset = |text: &str| history::parse_rfc3339_ms(text).filter(|at| *at > 0);
+    let kind_of = |window: &str| match window {
+        "5h" => Some(WindowKind::FiveHours),
+        "weekly" => Some(WindowKind::Week),
+        _ => None,
+    };
+    let mut windows: Vec<Window> = Vec::new();
+    for group in answer.pointer("/command/data/groups").and_then(Value::as_array).into_iter().flatten() {
+        let name = group.get("name").and_then(Value::as_str).map(str::to_owned);
+        for bucket in group.get("buckets").and_then(Value::as_array).into_iter().flatten() {
+            let (Some(kind), Some(left)) = (bucket.get("window").and_then(Value::as_str).and_then(kind_of), bucket.get("remaining_fraction").and_then(Value::as_f64)) else { continue };
+            let resets_ms = bucket.get("reset_time").and_then(Value::as_str).and_then(reset);
+            windows.push(Window { kind, model: name.clone(), percent: ((1.0 - left) * 100.0).clamp(0.0, 100.0), resets_ms });
+        }
+    }
+    if windows.is_empty() {
+        // An answer without the data: the lines of its text.
+        for line in response.lines() {
+            let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
+            let [group, limit, left, resets] = fields[..] else { continue };
+            let kind = if limit.to_ascii_lowercase().contains("week") { WindowKind::Week } else { WindowKind::FiveHours };
+            let Ok(left) = left.trim_end_matches('%').parse::<f64>() else { continue };
+            windows.push(Window { kind, model: Some(group.to_owned()), percent: (100.0 - left).clamp(0.0, 100.0), resets_ms: reset(resets) });
+        }
+    }
+    if windows.is_empty() {
+        return Plan::Unknown(model::shorten(if response.is_empty() { "no quota for this account" } else { response }, 200));
+    }
+    // Each group's five hours before its week, as Claude's are shown.
+    let mut groups: Vec<Option<String>> = Vec::new();
+    for window in &windows {
+        if !groups.contains(&window.model) {
+            groups.push(window.model.clone());
+        }
+    }
+    windows.sort_by_key(|window| (groups.iter().position(|group| *group == window.model), window.kind == WindowKind::Week));
+    Plan::Limits { name: None, windows, extra: None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_quota_groups_are_windows() {
+        let output = json!({
+            "conversation_id": "", "status": "SUCCESS", "num_turns": 0,
+            "response": "Gemini Models\tWeekly Limit Remaining\t100%\t2030-01-07T17:00:00Z\n",
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.75, "reset_time": "2030-01-07T17:00:00Z"},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.1, "reset_time": "2030-01-01T05:00:00Z"}
+                ]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+                ]}
+            ]}}
+        })
+        .to_string();
+        let Plan::Limits { windows, .. } = parse_antigravity(&format!("warming up\n{output}\n")) else { panic!("{:?}", parse_antigravity(&output)) };
+        let read: Vec<(WindowKind, &str, i64, bool)> =
+            windows.iter().map(|w| (w.kind, w.model.as_deref().unwrap_or(""), w.percent.round() as i64, w.resets_ms.is_some())).collect();
+        assert_eq!(
+            read,
+            vec![
+                (WindowKind::FiveHours, "Gemini Models", 90, true),
+                (WindowKind::Week, "Gemini Models", 25, true),
+                (WindowKind::Week, "Claude and GPT models", 0, false),
+            ],
+            "used shares, five hours first, a limit not started has no reset"
+        );
+    }
+
+    #[test]
+    fn antigravity_text_lines_and_refusals() {
+        let lines = json!({"status": "SUCCESS", "num_turns": 0, "response": "Gemini Models\tFive Hour Limit Remaining\t99%\t2030-01-01T05:00:00Z\n"}).to_string();
+        let Plan::Limits { windows, .. } = parse_antigravity(&lines) else { panic!() };
+        assert_eq!((windows[0].kind, windows[0].percent.round() as i64), (WindowKind::FiveHours, 1));
+        let prompt = json!({"status": "SUCCESS", "num_turns": 1, "response": "It looks like you tried to pass /usage"}).to_string();
+        assert!(matches!(parse_antigravity(&prompt), Plan::Unknown(_)), "an answer of the model is no quota");
+        let key = json!({"status": "SUCCESS", "num_turns": 0, "response": ""}).to_string();
+        assert!(matches!(parse_antigravity(&key), Plan::Unknown(_)), "an API key has no account quota");
+        assert!(matches!(parse_antigravity("agy: command not found"), Plan::Unknown(_)));
+    }
 
     fn answer(body: Value) -> String {
         let events = [

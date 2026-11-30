@@ -136,6 +136,7 @@ pub fn image_type(name: &str) -> Option<&'static str> {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // one event at a time goes through a channel
 pub enum LiveEvent {
     /// The harness named the session, at once for OpenCode and on its first line for Claude.
     Session(String),
@@ -154,7 +155,39 @@ pub enum LiveEvent {
     /// The harness took a prompt sent while the turn ran ([`StopHandle::say`]); one event per
     /// prompt, in the order they were sent.
     Heard,
+    /// The harness could not reach its model and tries again (Claude's `api_retry`); `None`
+    /// once the model answers.
+    Retrying(Option<ApiRetry>),
     Finished { ok: bool, error: Option<String> },
+}
+
+/// A call to the model that failed and is tried again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiRetry {
+    /// The attempt about to be made, from 1.
+    pub attempt: u32,
+    pub max_retries: u32,
+    /// How long the harness waits before it.
+    pub delay_ms: u64,
+    /// The HTTP status of the failure; none when nothing answered (the network, a timeout).
+    pub status: Option<u16>,
+    /// What went wrong, as the harness names it: `overloaded`, `rate_limit`, `server_error`...
+    pub error: String,
+}
+
+/// The retry a line of Claude's stream announces.
+fn api_retry(value: &Value) -> Option<ApiRetry> {
+    if value.get("type").and_then(Value::as_str) != Some("system") || value.get("subtype").and_then(Value::as_str) != Some("api_retry") {
+        return None;
+    }
+    let number = |name: &str| value.get(name).and_then(Value::as_u64);
+    Some(ApiRetry {
+        attempt: number("attempt").unwrap_or(1) as u32,
+        max_retries: number("max_retries").unwrap_or(0) as u32,
+        delay_ms: number("retry_delay_ms").unwrap_or(0),
+        status: number("error_status").and_then(|status| u16::try_from(status).ok()),
+        error: value.get("error").and_then(Value::as_str).unwrap_or("unknown").to_owned(),
+    })
 }
 
 /// A command or an agent a harness runs in the background.
@@ -570,6 +603,8 @@ pub fn start(spec: TurnSpec) -> io::Result<Turn> {
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", resolved.display())))?;
     let pid = child.id();
     let (sender, events) = unbounded();
+    // The prompt shows at once: a harness may take a second or more to say anything.
+    let _ = sender.unbounded_send(LiveEvent::Update(Transcript { entries: vec![prompt_entry(&prompt_blocks(&spec), now_ms())], ..Transcript::default() }));
 
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut acp_stdin = None;
@@ -822,6 +857,8 @@ fn read_claude(
         _ => None,
     });
     let mut own_seen = false;
+    // A call to the model failed and is tried again: the window says so until it answers.
+    let mut retrying = false;
     for line in lines {
         let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
         if !named && let Some(id) = value.get("session_id").and_then(Value::as_str) {
@@ -829,6 +866,15 @@ fn read_claude(
             let _ = sender.unbounded_send(LiveEvent::Session(id.to_owned()));
         }
         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(retry) = api_retry(&value) {
+            retrying = true;
+            let _ = sender.unbounded_send(LiveEvent::Retrying(Some(retry)));
+            continue;
+        }
+        if retrying && matches!(kind, "user" | "assistant" | "stream_event" | "result") {
+            retrying = false;
+            let _ = sender.unbounded_send(LiveEvent::Retrying(None));
+        }
         if resting && matches!(kind, "user" | "assistant" | "stream_event") {
             resting = false;
             let _ = sender.unbounded_send(LiveEvent::Resting(false));
@@ -1006,16 +1052,51 @@ fn codex_block(item: &Value, done: bool) -> Option<Block> {
     })
 }
 
+/// What Codex says while it tries its model again: `Reconnecting... 2/5 (unexpected status
+/// 401 Unauthorized: ...)`. The last failure comes as a plain `error`, then `turn.failed`.
+fn codex_retry(message: &str) -> Option<ApiRetry> {
+    let rest = message.strip_prefix("Reconnecting...")?.trim_start();
+    let (count, reason) = rest.split_once(' ').unwrap_or((rest, ""));
+    let (attempt, max) = count.split_once('/')?;
+    let reason = reason.trim().trim_start_matches('(').trim_end_matches(')');
+    // `unexpected status 401 Unauthorized: details`: the words before the details.
+    let short = reason.split(':').next().unwrap_or(reason).trim();
+    let status = short.split_whitespace().find_map(|word| word.parse::<u16>().ok().filter(|code| (100..600).contains(code)));
+    Some(ApiRetry {
+        attempt: attempt.parse().ok()?,
+        max_retries: max.parse().ok()?,
+        delay_ms: 0,
+        status: None,
+        error: match status {
+            Some(_) => short.to_owned(),
+            None if short.is_empty() => "unknown".to_owned(),
+            None => model::shorten(short, 80),
+        },
+    })
+}
+
 /// Builds the turn from `codex exec --json`: `thread.started` names the session, items
-/// start, update and complete, `turn.failed` and `error` carry what went wrong.
-/// UNVERIFIED against a real Codex run: written from its `exec_events.rs`.
+/// start, update and complete, `turn.failed` and `error` carry what went wrong, and an
+/// `error` that says `Reconnecting...` is a retry. Checked against Codex 0.172 refused by
+/// its API (no key): its lines were these.
 fn read_codex(lines: impl Iterator<Item = String>, prompt: &[Block], sender: &UnboundedSender<LiveEvent>) -> Option<String> {
     let mut turn = Transcript::default();
     turn.entries.push(prompt_entry(prompt, now_ms()));
     let mut error = None;
+    let mut retrying = false;
     for line in lines {
         let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
-        let block = match value.get("type").and_then(Value::as_str).unwrap_or("") {
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(retry) = (kind == "error").then(|| value.get("message").and_then(Value::as_str).and_then(codex_retry)).flatten() {
+            retrying = true;
+            let _ = sender.unbounded_send(LiveEvent::Retrying(Some(retry)));
+            continue;
+        }
+        if retrying && kind != "error" {
+            retrying = false;
+            let _ = sender.unbounded_send(LiveEvent::Retrying(None));
+        }
+        let block = match kind {
             "thread.started" => {
                 if let Some(id) = value.get("thread_id").and_then(Value::as_str) {
                     let _ = sender.unbounded_send(LiveEvent::Session(id.to_owned()));
@@ -1326,6 +1407,67 @@ mod tests {
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
             }
         }
+    }
+
+    #[test]
+    fn codex_reconnects_are_retries_and_only_the_last_error_fails_the_turn() {
+        let lines = [
+            r#"{"type":"thread.started","thread_id":"t1"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"error","message":"Reconnecting... 2/5 (unexpected status 503 Service Unavailable: busy, url: https://example.invalid/v1/responses)"}"#,
+            r#"{"type":"error","message":"Reconnecting... 3/5 (stream disconnected before completion)"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Hello."}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ]
+        .map(String::from);
+        let (sender, mut events) = unbounded();
+        let error = read_codex(lines.into_iter(), &[Block::Text { text: "Hi".into() }], &sender);
+        assert_eq!(error, None, "a turn that answered after reconnecting did not fail");
+        let mut retries = Vec::new();
+        while let Ok(Some(event)) = events.try_next() {
+            if let LiveEvent::Retrying(retry) = event {
+                retries.push(retry);
+            }
+        }
+        assert_eq!(retries.len(), 3);
+        let first = retries[0].as_ref().unwrap();
+        assert_eq!((first.attempt, first.max_retries, first.error.as_str()), (2, 5, "unexpected status 503 Service Unavailable"));
+        assert_eq!(retries[1].as_ref().map(|retry| retry.error.as_str()), Some("stream disconnected before completion"));
+        assert_eq!(retries[2], None);
+
+        let failed = [
+            r#"{"type":"error","message":"Reconnecting... 5/5 (unexpected status 401 Unauthorized: no key)"}"#,
+            r#"{"type":"error","message":"unexpected status 401 Unauthorized: no key"}"#,
+            r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: no key"}}"#,
+        ]
+        .map(String::from);
+        let (sender, _events) = unbounded();
+        let error = read_codex(failed.into_iter(), &[Block::Text { text: "Hi".into() }], &sender);
+        assert_eq!(error.as_deref(), Some("unexpected status 401 Unauthorized: no key"));
+    }
+
+    #[test]
+    fn a_retry_shows_until_the_model_answers() {
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1200,"error_status":529,"error":"overloaded","session_id":"s1"}"#,
+            r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":2400,"error_status":null,"error":"unknown","session_id":"s1"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#,
+        ]
+        .map(String::from);
+        let (sender, mut events) = unbounded();
+        read_claude(lines.into_iter(), &[Block::Text { text: "Hi".into() }], &sender, &claude_ask::Input::closed(), &claude_ask::Tasks::default());
+        let mut retries = Vec::new();
+        while let Ok(Some(event)) = events.try_next() {
+            if let LiveEvent::Retrying(retry) = event {
+                retries.push(retry);
+            }
+        }
+        assert_eq!(retries.len(), 3);
+        assert_eq!(retries[0], Some(ApiRetry { attempt: 1, max_retries: 10, delay_ms: 1200, status: Some(529), error: "overloaded".into() }));
+        assert_eq!(retries[1].as_ref().map(|retry| (retry.attempt, retry.status)), Some((2, None)));
+        assert_eq!(retries[2], None, "the answer ends it");
     }
 
     #[test]

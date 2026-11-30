@@ -48,6 +48,7 @@ enum SyncOp {
 const HISTORY: usize = 30;
 
 /// A commit opened from the history: its changes in the centre, read only.
+#[allow(clippy::type_complexity)]
 pub(super) struct CommitView {
     hash: String,
     title: String,
@@ -608,7 +609,7 @@ impl Shell {
             .border_color(if focused { theme.accent } else { theme.border })
             .when(field.text.is_empty() && !focused, |this| this.child(div().text_color(theme.text_muted).child(t("changes.message"))))
             .when(!field.text.is_empty() || focused, |this| {
-                this.children(text_field_lines(field, theme.text, theme.over_accent, theme.selection, theme.caret, 16., focused))
+                this.children(text_field_lines(field, theme.text, theme.text, super::text_selection(&theme), theme.caret, 16., focused))
             });
         let button = div()
             .id("commit-button")

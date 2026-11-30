@@ -105,8 +105,8 @@ pub fn from_vscode(text: &str, name: &str, read: &dyn Fn(&str) -> Option<String>
 
     // A rule without a scope sets the plain text and the background of old themes.
     let global = rules.iter().filter(|rule| rule.selectors.is_empty());
-    let global_fg = global.clone().filter_map(|rule| rule.foreground.clone()).last();
-    let global_bg = global.filter_map(|rule| rule.background.clone()).last();
+    let global_fg = global.clone().filter_map(|rule| rule.foreground.clone()).next_back();
+    let global_bg = global.filter_map(|rule| rule.background.clone()).next_back();
     let color = |key: &str| colors.get(key).and_then(Value::as_str).and_then(read_color);
     let background = color("editor.background").or(global_bg);
     let dark = match kind.as_deref() {

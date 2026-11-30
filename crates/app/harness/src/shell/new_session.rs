@@ -65,6 +65,20 @@ pub(super) struct NewSession {
     /// dialog still waits for that very start (not after Cancel, nor in a dialog opened again).
     busy: Option<u64>,
     focus: FocusHandle,
+    /// The session starts in a git worktree of its own, on a new branch (`vcs::worktree`).
+    own_branch: bool,
+}
+
+/// The name of a session's own branch and folder: `task-` and a few letters of the time.
+fn branch_name() -> String {
+    let mut n = (super::now_ms() / 1000) as u64 % 36u64.pow(5);
+    let mut letters = Vec::new();
+    for _ in 0..5 {
+        letters.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+        n /= 36;
+    }
+    letters.reverse();
+    format!("task-{}", letters.into_iter().collect::<String>())
 }
 
 /// Numbers the starts of the dialog.
@@ -76,7 +90,7 @@ static STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// own package and installer, since `opencode-ai` and `opencode.ai/install` stay on 1.
 /// Pi has an installer of its own (pi.dev). DeepSeek Harness and Antigravity's `agy` have
 /// none known: their docs say how.
-fn install_command(harness: &HarnessKind, windows: bool) -> Option<&'static str> {
+pub(super) fn install_command(harness: &HarnessKind, windows: bool) -> Option<&'static str> {
     Some(match (harness, windows) {
         (HarnessKind::Claude, true) => "irm https://claude.ai/install.ps1 | iex",
         (HarnessKind::Claude, false) => "curl -fsSL https://claude.ai/install.sh | bash",
@@ -98,7 +112,7 @@ impl Shell {
         let place = self.open.as_ref().and_then(|open| open.summary.cwd.as_deref()).map(|cwd| Place::Project(library::project_root(cwd).0.to_owned()));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        self.new_session = Some(NewSession { env: env.clone(), harness, place, path: TextField::from_text(""), error: None, busy: None, focus });
+        self.new_session = Some(NewSession { env: env.clone(), harness, place, path: TextField::from_text(""), error: None, busy: None, focus, own_branch: false });
         self.look_for_harnesses(env, cx);
         cx.notify();
     }
@@ -201,7 +215,7 @@ impl Shell {
         if dialog.busy.is_some() {
             return;
         }
-        let (env_id, harness) = (dialog.env.clone(), dialog.harness.clone());
+        let (env_id, harness, own_branch) = (dialog.env.clone(), dialog.harness.clone(), dialog.own_branch);
         let (path, make) = match &dialog.place {
             Some(Place::Project(root)) => (root.clone(), false),
             Some(Place::Folder) => (dialog.path.text.trim().to_owned(), false),
@@ -239,10 +253,15 @@ impl Shell {
                 } else if !std::path::Path::new(&folder).is_dir() {
                     return Err(t("new.no_folder").replace("{path}", &folder));
                 }
+            } else {
+                let check = if make { env.run("mkdir", &["-p", &folder], None) } else { env.run("test", &["-d", &folder], None) };
+                check.map_err(|error| if make { error.to_string() } else { t("new.no_folder").replace("{path}", &folder) })?;
+            }
+            if !own_branch {
                 return Ok(made);
             }
-            let check = if make { env.run("mkdir", &["-p", &folder], None) } else { env.run("test", &["-d", &folder], None) };
-            check.map(|_| made).map_err(|error| if make { error.to_string() } else { t("new.no_folder").replace("{path}", &folder) })
+            // A branch of its own: the session starts in the same subfolder of a new worktree.
+            vcs::worktree::create(&*env, &made, &branch_name()).map(|created| created.cwd).map_err(|error| format!("{}: {error}", t("new.own_branch_failed")))
         });
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -495,9 +514,25 @@ impl Shell {
                         .border_1()
                         .border_color(if focused { theme.accent } else { theme.border })
                         .overflow_hidden()
-                        .children(text_field_children(&dialog.path, theme.text, theme.over_accent, theme.selection, theme.caret, 16., focused)),
+                        .children(text_field_children(&dialog.path, theme.text, theme.text, super::text_selection(&theme), theme.caret, 16., focused)),
                 )
                 .child(div().text_size(px(11.)).text_color(theme.text_muted).child(hint))
+        });
+
+        // A new folder is no repository yet: no branch of its own there.
+        let branch_row = (place.is_some() && place != Some(Place::New)).then(|| {
+            let on = dialog.own_branch;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(checkbox_row("new-own-branch", t("new.own_branch"), on, &theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(dialog) = &mut this.new_session {
+                        dialog.own_branch = !dialog.own_branch;
+                        cx.notify();
+                    }
+                })))
+                .when(on, |this| this.child(div().pl(px(30.)).text_size(px(11.)).text_color(theme.text_muted).child(t("new.own_branch_hint"))))
         });
 
         let error = dialog.error.clone();
@@ -549,6 +584,7 @@ impl Shell {
             .child(project_list)
             .child(other_row)
             .children(path_field)
+            .children(branch_row)
             .children(error.map(|error| div().text_size(px(12.)).text_color(theme.error).child(error)))
             .child(div().flex().justify_end().gap(px(8.)).mt(px(4.)).child(cancel).child(start));
         Some(

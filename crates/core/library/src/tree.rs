@@ -157,7 +157,11 @@ fn project_label(cwd: &str) -> String {
 }
 
 /// Folders where agents and apps put the worktrees of a repository: `<repo>/<marker><name>`.
-const WORKTREE_MARKERS: [&str; 2] = ["/.claude/worktrees/", "/.worktrees/"];
+const WORKTREE_MARKERS: [&str; 3] = ["/.claude/worktrees/", "/.worktrees/", BOWYER_WORKTREES];
+
+/// The worktrees Bowyer makes for sessions (`vcs::worktree`): the user started them, so no
+/// other session is their parent.
+const BOWYER_WORKTREES: &str = "/.bowyer-worktrees/";
 
 /// The project a working folder belongs to: the folder itself, or the repository whose
 /// worktree it is, with the name of the worktree.
@@ -193,6 +197,9 @@ const STARTED_BY_SLACK_MS: i64 = 5 * 60 * 1000;
 /// Agents that hand work to other harnesses in worktrees leave no other trace of it.
 fn started_by<'a>(summary: &SessionSummary, in_roots: &HashMap<(String, String), Vec<&'a SessionSummary>>) -> Option<&'a SessionSummary> {
     let cwd = summary.cwd.as_deref()?;
+    if cwd.replace('\\', "/").contains(BOWYER_WORKTREES) {
+        return None;
+    }
     let (root, Some(_)) = project_root(cwd) else { return None };
     let candidates = in_roots.get(&(summary.key.env.0.clone(), folder_key(root)))?;
     candidates
@@ -744,10 +751,24 @@ mod tests {
         assert_eq!(project_root("C:/w/ide/.claude/worktrees/worker-405"), ("C:/w/ide", Some("worker-405")));
         assert_eq!(project_root("C:\\w\\ide\\.claude\\worktrees\\qa-1\\crates"), ("C:\\w\\ide", Some("qa-1")));
         assert_eq!(project_root("/srv/app/.worktrees/fix"), ("/srv/app", Some("fix")));
+        assert_eq!(project_root("C:\\w\\app\\.bowyer-worktrees\\task-k3f9\\src"), ("C:\\w\\app", Some("task-k3f9")));
         assert_eq!(project_root("/srv/app"), ("/srv/app", None));
         assert_eq!(project_root("/srv/app/.claude/worktrees/"), ("/srv/app/.claude/worktrees/", None));
         assert_eq!(folder_key("C:\\W\\Ide\\"), folder_key("c:/w/ide"));
         assert_ne!(folder_key("/srv/App"), folder_key("/srv/app"));
+    }
+
+    #[test]
+    fn a_session_in_a_branch_of_its_own_hangs_under_nobody() {
+        let mut lead = summary("lead", "Plan", "C:\\w\\ide", 100);
+        lead.created_ms = 10;
+        // Started by the user from the window while the lead worked: its own row in the repository.
+        let mut own = summary("b1", "Fix the login", "C:\\w\\ide\\.bowyer-worktrees\\task-k3f9", 60);
+        own.created_ms = 50;
+        let tree = build_tree(&[lead, own], &[], &HashMap::new(), SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
+        assert_eq!(tree.len(), 1, "one group for the repository and its worktrees");
+        let labels: Vec<&str> = tree[0].children.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, vec!["Plan", "Fix the login"]);
     }
 
     #[test]

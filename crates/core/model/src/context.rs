@@ -181,7 +181,8 @@ pub fn window_of(model: &str) -> Option<u64> {
     if model.starts_with("gpt-5") || model.contains("codex") {
         return Some(272_000);
     }
-    if model.contains("deepseek") {
+    // DeepSeek, and Gemini (in Antigravity under its own names such as "Gemini 3.1 Pro (High)").
+    if model.contains("deepseek") || model.contains("gemini") {
         return Some(1_048_576);
     }
     None

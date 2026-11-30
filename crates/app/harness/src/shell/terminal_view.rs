@@ -314,6 +314,9 @@ impl Shell {
 
     /// A shell in the folder of the open session, on its host; on this computer without one.
     pub(super) fn open_shell_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_folder_gone(cx) {
+            return;
+        }
         let (env, cwd) = match &self.open {
             Some(open) => (self.env_for(&open.summary.key.env), open.summary.cwd.clone()),
             None => (self.envs.first().cloned(), None),
@@ -330,6 +333,9 @@ impl Shell {
     /// folder of the open session.
     fn open_chosen_shell(&mut self, shell: terminal::Shell, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_menu = false;
+        if self.open_folder_gone(cx) {
+            return;
+        }
         let cwd = self.open.as_ref().filter(|open| open.summary.key.env.is_local()).and_then(|open| open.summary.cwd.clone());
         let line = launch::TerminalLine { line: shell.command_line.clone(), cwd: cwd.as_ref().map(PathBuf::from), env: Vec::new() };
         let title = format!("{} · {}", shell.name, cwd.as_deref().unwrap_or("~"));
