@@ -30,6 +30,7 @@ use crate::rerank;
 use crate::markdown::{Inline, MdBlock, Rich};
 
 mod composer;
+mod replies;
 pub(crate) use composer::picture_of_base64;
 mod change_tree;
 mod changes_view;
@@ -1381,7 +1382,8 @@ impl Shell {
         let library = self.library.clone();
         let cache = self.cache_dir.join("remote");
         let task = cx.background_spawn(async move {
-            let known = |path: &str| library.lock().ok()?.summary_by_source(path);
+            let env_id = env.id();
+            let known = |path: &str| library.lock().ok()?.summary_by_source(&env_id.0, path);
             let result = source.scan(&*env, &known, &cache);
             match result {
                 Ok(list) => {
@@ -1402,6 +1404,11 @@ impl Shell {
                 this.scanning -= 1;
                 this.scans_running.remove(&scan_key);
                 match result {
+                    // A host removed while it was being read has nothing to try again, and
+                    // what the scan stored before it ended leaves the library with it.
+                    _ if this.env_for(&scan_key.0).is_none() => {
+                        let _ = this.lib().store_scan(&scan_key.0.0, scan_key.1.id(), &[]);
+                    }
                     Err(error) => {
                         let retry = Retry::after(this.scan_failures.get(&scan_key).map(|(_, retry)| retry));
                         log::info!("scan failed, again in {:?}: {error}", retry.delay);
@@ -1574,7 +1581,8 @@ impl Shell {
         let task = cx.background_spawn(async move {
             let mut changed = false;
             for source in history::builtin_sources() {
-                let known = |path: &str| library.lock().ok()?.summary_by_source(path);
+                let env_id = env.id();
+                let known = |path: &str| library.lock().ok()?.summary_by_source(&env_id.0, path);
                 if let Ok(list) = source.scan(&*env, &known, &cache)
                     && let Ok(mut library) = library.lock()
                 {
@@ -2450,6 +2458,9 @@ impl Shell {
     /// Window shortcuts that work wherever the focus is, before text fields see the key.
     fn root_capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
+        if self.ssh_form.is_some() {
+            return;
+        }
         if stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.shift && stroke.key == "`" {
             self.toggle_terminal(window, cx);
             cx.stop_propagation();
@@ -2481,6 +2492,13 @@ impl Shell {
     fn root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let primary = stroke.modifiers.control || stroke.modifiers.platform;
+        // The SSH hosts dialog keeps the keys: none reaches the window behind it.
+        if self.ssh_form.is_some() {
+            if stroke.key == "escape" {
+                self.close_ssh_hosts(cx);
+            }
+            return;
+        }
         if stroke.key == "escape" && self.viewer.take().is_some() {
             cx.notify();
             return;
@@ -2987,7 +3005,6 @@ impl Shell {
                     .child(self.hide_pane_button(Side::Left, cx)),
             );
 
-        let ssh_form = self.render_ssh_form(window, cx);
         let rows = self.rows.len();
         let tree = uniform_list("tree", rows, cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
             range.map(|ix| this.render_row(ix, window, cx)).collect::<Vec<_>>()
@@ -3044,7 +3061,7 @@ impl Shell {
                     .gap(px(2.))
                     .children(self.render_update_chip(&theme, cx))
                     .child(chip("ssh", "SSH +", &theme).on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.toggle_ssh_form(window, cx),
+                        |this, _: &ClickEvent, window, cx| this.open_ssh_hosts(true, window, cx),
                     ))),
             );
         let footer_menu = self.render_footer_menu(cx);
@@ -3124,7 +3141,6 @@ impl Shell {
             .child(div().px(px(10.)).pb(px(8.)).child(search_box))
             .children(rank_bar)
             .children(ranker_menu)
-            .children(ssh_form)
             .child(
                 div()
                     .flex_1()
@@ -4633,10 +4649,46 @@ fn scan_problem(error: &str) -> String {
     if envs::refused_sign_in(error).is_some() {
         return t("scan.refused").to_string();
     }
-    // The scan's own prefix (`host · Harness: `) goes; ssh's last line tells the most.
-    let said = error.split_once(": ").map_or(error, |(_, rest)| rest);
+    // ssh's last line tells the most.
+    let said = scan_said(error);
     let last = said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or(said);
     last.chars().take(200).collect()
+}
+
+/// What the program said when a scan failed: the scan's own prefix (`host · Harness: `)
+/// goes, and the host's name the connection puts before it.
+fn scan_said(error: &str) -> &str {
+    match error.split_once(": ") {
+        Some((prefix, rest)) => {
+            let host = prefix.split(" · ").next().unwrap_or(prefix);
+            rest.strip_prefix(host).and_then(|rest| rest.strip_prefix(": ")).unwrap_or(rest)
+        }
+        None => error,
+    }
+}
+
+/// The whole of what the program said when a scan failed, when it says more than the
+/// short line of [`scan_problem`].
+pub(crate) fn scan_detail(error: &str) -> Option<String> {
+    let detail = clean_error(scan_said(error));
+    (detail.trim() != scan_problem(error).trim()).then_some(detail)
+}
+
+/// What a failure ssh reports in its own words usually means, for the ones that do not
+/// say it themselves.
+pub(crate) fn scan_hint(error: &str) -> Option<&'static str> {
+    let said = scan_said(error);
+    if said.contains("Could not resolve hostname") {
+        Some(t("scan.hint_dns"))
+    } else if said.contains("connect to host") && (said.contains("Permission denied") || said.contains("forbidden by its access permissions")) {
+        Some(t("scan.hint_blocked"))
+    } else if said.contains("connect to host") && said.contains("timed out") {
+        Some(t("scan.hint_timeout"))
+    } else if said.contains("connect to host") && said.contains("refused") {
+        Some(t("scan.hint_refused"))
+    } else {
+        None
+    }
 }
 
 /// What to tell when `error` says the host's local name leads to the internet (see
@@ -5094,6 +5146,7 @@ impl Render for Shell {
         let resize_border = self.render_resize_border(window);
         let settings = self.settings.map(|page| self.render_settings(page, window, cx));
         let new_session = self.render_new_session(window, cx);
+        let ssh_dialog = self.render_ssh_dialog(window, cx);
         let quit_ask = self.render_quit_ask(cx);
         div()
             .id("shell")
@@ -5138,6 +5191,7 @@ impl Render for Shell {
             .children(selection_bubble)
             .children(path_menu)
             .children(new_session)
+            .children(ssh_dialog)
             .children(quit_ask)
     }
 }
@@ -5298,6 +5352,11 @@ mod pinned_tests {
             super::scan_problem("box · Codex: ssh: connect to host box port 22: Connection timed out\r\n"),
             "ssh: connect to host box port 22: Connection timed out"
         );
+        // The host's name the connection puts before ssh's words is not said twice.
+        assert_eq!(
+            super::scan_problem("box · Codex: box: ssh: Could not resolve hostname box: No such host is known.\r\n"),
+            "ssh: Could not resolve hostname box: No such host is known."
+        );
         // A local name that leads to the internet is told before the changed key it shows.
         let stray = format!(
             "dev-vm · Claude Code: dev-vm: dev-vm.mshome.net is a name of the local network, yet it resolves on the internet to 203.0.113.7; Bowyer does not connect there.\n{error}"
@@ -5306,6 +5365,24 @@ mod pinned_tests {
         assert!(line.contains("dev-vm.mshome.net") && line.contains("203.0.113.7"), "{line}");
         assert!(!line.contains("ssh-keygen"), "{line}");
         assert_eq!(cfg!(windows), line.contains("hosts.ics"), "{line}");
+    }
+
+    /// A failure ssh tells in one line is not told twice on a host's page, and the ones that
+    /// do not say why get a hint.
+    #[test]
+    fn a_failure_is_told_once_with_a_hint() {
+        let unresolved = "box · Pi: box: ssh: Could not resolve hostname box: No such host is known.\r\n";
+        assert_eq!(super::scan_detail(unresolved), None);
+        assert_eq!(super::scan_hint(unresolved), Some(crate::i18n::t("scan.hint_dns")));
+        let blocked = "vm · Codex: vm: ssh: connect to host 192.0.2.10 port 22: Permission denied\r\n";
+        assert_eq!(super::scan_hint(blocked), Some(crate::i18n::t("scan.hint_blocked")));
+        assert_eq!(super::scan_hint("vm · Codex: ssh: connect to host vm port 22: Connection timed out"), Some(crate::i18n::t("scan.hint_timeout")));
+        assert_eq!(super::scan_hint("vm · Codex: ssh: connect to host vm port 22: Connection refused"), Some(crate::i18n::t("scan.hint_refused")));
+        // A refused sign-in says "Permission denied" too, and is not a blocked connection.
+        assert_eq!(super::scan_hint("vm · Codex: vm: user@vm: Permission denied (publickey)."), None);
+        // Several lines show whole, without the scan's prefix.
+        let detail = super::scan_detail("vm · Codex: vm: Warning: something\nssh: the real reason").unwrap();
+        assert_eq!(detail, "Warning: something\nssh: the real reason");
     }
 
     /// The order a model ranked a query in outlives the search done again for it.

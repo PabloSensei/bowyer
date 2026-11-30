@@ -351,14 +351,18 @@ impl Library {
         Ok(rows.flatten().filter_map(|data| serde_json::from_str(&data).ok()).collect())
     }
 
-    /// The cached summary read from a source file, to skip files that did not change.
-    pub fn summary_by_source(&self, source_path: &str) -> Option<SessionSummary> {
+    /// The cached summary read from a source file of the environment `env`, to skip files
+    /// that did not change. Two hosts can have the same paths (one machine under two
+    /// names, or the same user's home on two machines): a summary of another environment,
+    /// or one stored under this environment with another's key, is not taken.
+    pub fn summary_by_source(&self, env: &str, source_path: &str) -> Option<SessionSummary> {
         self.connection
-            .query_row("SELECT data FROM summaries WHERE source_path = ?1", [source_path], |row| row.get::<_, String>(0))
+            .query_row("SELECT data FROM summaries WHERE env = ?1 AND source_path = ?2", params![env, source_path], |row| row.get::<_, String>(0))
             .optional()
             .ok()
             .flatten()
-            .and_then(|data| serde_json::from_str(&data).ok())
+            .and_then(|data| serde_json::from_str::<SessionSummary>(&data).ok())
+            .filter(|summary| summary.key.env.0 == env)
     }
 
     /// Adds the text of a whole transcript to the index of a session.
@@ -846,7 +850,12 @@ mod tests {
         let left = library.summaries().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].updated_ms, 3);
-        assert!(library.summary_by_source("/h/b.jsonl").is_some());
+        assert!(library.summary_by_source("local", "/h/b.jsonl").is_some());
+        assert!(library.summary_by_source("ssh:other", "/h/b.jsonl").is_none(), "another host's file of the same path is its own");
+        // A host added under a second name once took the first name's summaries: stored under
+        // the new host with the old key, they are read again, not taken.
+        library.store_scan("ssh:new", "claude", &[summary("b", "Docs", "/w/app", 3)]).unwrap();
+        assert!(library.summary_by_source("ssh:new", "/h/b.jsonl").is_none());
         assert!(library.search("parser", 10).unwrap().is_empty(), "a forgotten session leaves the index");
     }
 

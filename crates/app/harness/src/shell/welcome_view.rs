@@ -100,9 +100,7 @@ impl Shell {
                             .gap(px(10.))
                             .child(action("welcome-new", t("welcome.new"), true).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_new_session(window, cx))))
                             .child(action("welcome-ssh", t("welcome.ssh"), false).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                if this.ssh_form.is_none() {
-                                    this.toggle_ssh_form(window, cx);
-                                }
+                                this.open_ssh_hosts(true, window, cx);
                             }))),
                     )
                     .child(div().text_size(px(12.)).text_color(theme.text_muted).child(t("welcome.later"))),

@@ -111,6 +111,12 @@ impl Shell {
         matches!(self.plans.get(&(env.clone(), HarnessKind::Claude)).and_then(|state| state.plan.as_ref()), Some(Plan::Api))
     }
 
+    /// Whether the last look at Claude Code's login on this machine failed: its line would
+    /// be the error, not who is signed in.
+    pub(super) fn login_unknown(&self, env: &EnvId) -> bool {
+        self.plans.get(&(env.clone(), HarnessKind::Claude)).is_some_and(|state| state.account.is_none() && matches!(state.plan, Some(Plan::Unknown(_))))
+    }
+
     /// Who Claude Code runs as on this machine, in one line: the way it is signed in and the
     /// account. `None` before the first answer.
     pub(super) fn login_line(&self, env: &EnvId) -> Option<String> {

@@ -337,7 +337,8 @@ pub enum ChangeKind {
     Deleted,
 }
 
-/// A file an agent changed, summed over the session.
+/// A file an agent changed over the session. Its lines are what the session's edits come
+/// to: a line one edit added and a later one took out counts nowhere.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChange {
     pub path: String,
@@ -690,7 +691,7 @@ impl Transcript {
 
     /// Files the session changed, from its edit and write calls, in first-touch order.
     pub fn changes(&self) -> Vec<FileChange> {
-        let mut changes: Vec<FileChange> = Vec::new();
+        let mut tallies: Vec<LineTally> = Vec::new();
         for block in self.entries.iter().flat_map(|entry| &entry.blocks) {
             let Block::ToolCall { name, kind: ToolKind::Edit, input, result, .. } = block else {
                 continue;
@@ -698,21 +699,22 @@ impl Transcript {
             if result.as_ref().is_some_and(|result| result.is_error) {
                 continue;
             }
-            for (path, kind, added, removed) in edit_effects(name, input) {
-                match changes.iter_mut().find(|change| change.path == path) {
-                    Some(change) => {
-                        change.added += added;
-                        change.removed += removed;
-                        change.edits += 1;
-                        if kind == ChangeKind::Deleted {
-                            change.kind = ChangeKind::Deleted;
-                        }
+            for effect in edit_effects(name, input) {
+                let at = match tallies.iter().position(|tally| tally.change.path == effect.path) {
+                    Some(at) => {
+                        tallies[at].change.edits += 1;
+                        at
                     }
-                    None => changes.push(FileChange { path, kind, added, removed, edits: 1 }),
-                }
+                    None => {
+                        let change = FileChange { path: effect.path.clone(), kind: effect.kind, added: 0, removed: 0, edits: 1 };
+                        tallies.push(LineTally { change, balance: Lines::new(), text: None });
+                        tallies.len() - 1
+                    }
+                };
+                tallies[at].apply(&effect);
             }
         }
-        changes
+        tallies.into_iter().map(LineTally::finish).collect()
     }
 
     /// The files each prompt's turn changed, by the prompt's uuid: those its edits named,
@@ -732,7 +734,7 @@ impl Transcript {
                 }
                 // Claude Code's own words for a file a write made.
                 let created = result.as_ref().is_some_and(|result| result.text.starts_with("File created successfully"));
-                for (path, ..) in edit_effects(name, input) {
+                for EditEffect { path, .. } in edit_effects(name, input) {
                     if files.iter().any(|file| same_path(&file.path, &path)) {
                         continue;
                     }
@@ -890,12 +892,83 @@ fn str_field<'a>(input: &'a Value, names: &[&str]) -> Option<&'a str> {
     names.iter().find_map(|name| input.get(*name).and_then(Value::as_str))
 }
 
-fn line_count(text: &str) -> u32 {
-    if text.is_empty() { 0 } else { text.lines().count() as u32 }
+/// What one edit call did to one file: the lines it took out and put in, and for a write
+/// the whole text.
+struct EditEffect<'a> {
+    path: String,
+    kind: ChangeKind,
+    old: Vec<&'a str>,
+    new: Vec<&'a str>,
+    written: Option<&'a str>,
 }
 
-/// What one edit call did to which files: path, kind, lines added and removed.
-fn edit_effects(name: &str, input: &Value) -> Vec<(String, ChangeKind, u32, u32)> {
+impl<'a> EditEffect<'a> {
+    fn new(path: &str, kind: ChangeKind) -> Self {
+        Self { path: path.to_owned(), kind, old: Vec::new(), new: Vec::new(), written: None }
+    }
+
+    fn replace(&mut self, old: &'a str, new: &'a str) {
+        self.old.extend(old.lines());
+        self.new.extend(new.lines());
+    }
+}
+
+/// Lines with how many times each is there, more or less.
+type Lines = std::collections::HashMap<String, i64>;
+
+fn count(lines: &mut Lines, of: impl IntoIterator<Item = impl AsRef<str>>, by: i64) {
+    for line in of {
+        *lines.entry(line.as_ref().trim_end().to_owned()).or_default() += by;
+    }
+}
+
+/// The lines of one file over a session: how many times each was put in more than taken
+/// out (or the other way), and, from the session's first write of it on, the lines it has.
+struct LineTally {
+    change: FileChange,
+    balance: Lines,
+    text: Option<Lines>,
+}
+
+impl LineTally {
+    fn apply(&mut self, effect: &EditEffect<'_>) {
+        if effect.kind == ChangeKind::Deleted {
+            self.change.kind = ChangeKind::Deleted;
+        }
+        if let Some(content) = effect.written {
+            // A write takes out what the file had since the last one: that write and the
+            // edits after it.
+            if let Some(before) = self.text.take() {
+                for (line, n) in before {
+                    *self.balance.entry(line).or_default() -= n;
+                }
+            }
+            count(&mut self.balance, content.lines(), 1);
+            let mut text = Lines::new();
+            count(&mut text, content.lines(), 1);
+            self.text = Some(text);
+            return;
+        }
+        count(&mut self.balance, &effect.old, -1);
+        count(&mut self.balance, &effect.new, 1);
+        if effect.kind == ChangeKind::Deleted {
+            self.text = None;
+        } else if let Some(text) = &mut self.text {
+            count(text, &effect.old, -1);
+            count(text, &effect.new, 1);
+        }
+    }
+
+    fn finish(mut self) -> FileChange {
+        let (added, removed) = self.balance.values().fold((0i64, 0i64), |(a, r), &n| if n > 0 { (a + n, r) } else { (a, r - n) });
+        self.change.added = u32::try_from(added).unwrap_or(u32::MAX);
+        self.change.removed = u32::try_from(removed).unwrap_or(u32::MAX);
+        self.change
+    }
+}
+
+/// What one edit call did to which files.
+fn edit_effects<'a>(name: &str, input: &'a Value) -> Vec<EditEffect<'a>> {
     let lower = name.to_ascii_lowercase();
     if lower == "apply_patch" || lower == "patch" {
         let patch = str_field(input, &["input", "patch", "command"]).unwrap_or_default();
@@ -904,33 +977,33 @@ fn edit_effects(name: &str, input: &Value) -> Vec<(String, ChangeKind, u32, u32)
     let Some(path) = str_field(input, &["file_path", "path", "filePath", "notebook_path"]) else {
         return Vec::new();
     };
-    let path = path.to_owned();
     match lower.as_str() {
         "write" | "write_file" | "create_file" | "write_to_file" => {
-            let content = str_field(input, &["content", "contents"]).unwrap_or_default();
-            vec![(path, ChangeKind::Created, line_count(content), 0)]
+            let mut effect = EditEffect::new(path, ChangeKind::Created);
+            effect.written = Some(str_field(input, &["content", "contents"]).unwrap_or_default());
+            vec![effect]
         }
         "multiedit" => {
-            let (mut added, mut removed) = (0, 0);
-            if let Some(edits) = input.get("edits").and_then(Value::as_array) {
-                for edit in edits {
-                    added += line_count(str_field(edit, &["new_string"]).unwrap_or_default());
-                    removed += line_count(str_field(edit, &["old_string"]).unwrap_or_default());
-                }
+            let mut effect = EditEffect::new(path, ChangeKind::Modified);
+            for edit in input.get("edits").and_then(Value::as_array).into_iter().flatten() {
+                effect.replace(str_field(edit, &["old_string"]).unwrap_or_default(), str_field(edit, &["new_string"]).unwrap_or_default());
             }
-            vec![(path, ChangeKind::Modified, added, removed)]
+            vec![effect]
         }
         _ => {
-            let new = str_field(input, &["new_string", "newString", "new_str"]).unwrap_or_default();
-            let old = str_field(input, &["old_string", "oldString", "old_str"]).unwrap_or_default();
-            vec![(path, ChangeKind::Modified, line_count(new), line_count(old))]
+            let mut effect = EditEffect::new(path, ChangeKind::Modified);
+            effect.replace(
+                str_field(input, &["old_string", "oldString", "old_str"]).unwrap_or_default(),
+                str_field(input, &["new_string", "newString", "new_str"]).unwrap_or_default(),
+            );
+            vec![effect]
         }
     }
 }
 
 /// The files of a patch in the `*** Begin Patch` format of Codex.
-fn patch_effects(patch: &str) -> Vec<(String, ChangeKind, u32, u32)> {
-    let mut effects: Vec<(String, ChangeKind, u32, u32)> = Vec::new();
+fn patch_effects(patch: &str) -> Vec<EditEffect<'_>> {
+    let mut effects: Vec<EditEffect<'_>> = Vec::new();
     for line in patch.lines() {
         let header = [
             ("*** Add File: ", ChangeKind::Created),
@@ -940,14 +1013,14 @@ fn patch_effects(patch: &str) -> Vec<(String, ChangeKind, u32, u32)> {
         .into_iter()
         .find_map(|(prefix, kind)| line.strip_prefix(prefix).map(|path| (path, kind)));
         if let Some((path, kind)) = header {
-            effects.push((path.trim().to_owned(), kind, 0, 0));
+            effects.push(EditEffect::new(path.trim(), kind));
             continue;
         }
         let Some(current) = effects.last_mut() else { continue };
-        if line.starts_with('+') {
-            current.2 += 1;
-        } else if line.starts_with('-') {
-            current.3 += 1;
+        if let Some(added) = line.strip_prefix('+') {
+            current.new.push(added);
+        } else if let Some(removed) = line.strip_prefix('-') {
+            current.old.push(removed);
         }
     }
     effects
@@ -1116,21 +1189,33 @@ mod tests {
     }
 
     #[test]
-    fn edits_add_up_per_file() {
+    fn edits_come_to_what_they_left_per_file() {
         let transcript = Transcript {
             entries: vec![entry(vec![
+                // A file the session made: an edit of a line it wrote leaves only lines added.
                 call("Write", json!({"file_path": "a.rs", "content": "1\n2\n3"}), Some("ok")),
                 call("Edit", json!({"file_path": "a.rs", "old_string": "1", "new_string": "x\ny"}), Some("ok")),
                 call("apply_patch", json!({"input": "*** Begin Patch\n*** Update File: b.rs\n-old\n+new\n+more\n*** End Patch"}), Some("ok")),
+                // Edited back and forth: the context an edit repeats and a change undone later
+                // count nowhere.
+                call("Edit", json!({"file_path": "c.rs", "old_string": "fn a() {\n    one();\n}", "new_string": "fn a() {\n    two();\n}"}), Some("ok")),
+                call("Edit", json!({"file_path": "c.rs", "old_string": "    two();", "new_string": "    one();"}), Some("ok")),
+                call("Edit", json!({"file_path": "c.rs", "old_string": "}", "new_string": "}\nfn b() {}"}), Some("ok")),
+                // Written twice: the second write takes the first one's text out.
+                call("Write", json!({"file_path": "d.md", "content": "a\nb\nc"}), Some("ok")),
+                call("Write", json!({"file_path": "d.md", "content": "a\nb\nd"}), Some("ok")),
+                // An edit between two writes whose text the session did not see whole (a
+                // file Claude reformatted) still leaves only the last write.
+                call("Write", json!({"file_path": "e.md", "content": "1\n2\n3"}), Some("ok")),
+                call("Edit", json!({"file_path": "e.md", "old_string": "not there", "new_string": "q"}), Some("ok")),
+                call("Write", json!({"file_path": "e.md", "content": "1\n2\n3"}), Some("ok")),
             ])],
             ..Default::default()
         };
         let changes = transcript.changes();
-        assert_eq!(changes.len(), 2);
-        assert_eq!(changes[0].path, "a.rs");
-        assert_eq!((changes[0].added, changes[0].removed, changes[0].edits), (5, 1, 2));
+        let lines: Vec<(&str, u32, u32, u32)> = changes.iter().map(|c| (c.path.as_str(), c.added, c.removed, c.edits)).collect();
+        assert_eq!(lines, vec![("a.rs", 4, 0, 2), ("b.rs", 2, 1, 1), ("c.rs", 1, 0, 3), ("d.md", 3, 0, 2), ("e.md", 3, 0, 3)]);
         assert_eq!(changes[0].kind, ChangeKind::Created);
-        assert_eq!((changes[1].added, changes[1].removed), (2, 1));
     }
 
     #[test]

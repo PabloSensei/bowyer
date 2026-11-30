@@ -1695,6 +1695,17 @@ impl Shell {
             return;
         }
         let stroke = &event.keystroke;
+        // Tab in an empty composer takes the reply the last answer invites; while the input
+        // service has a reading open, Tab is its own.
+        let bare = !stroke.modifiers.shift && !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform;
+        if stroke.key == "tab" && bare && self.composer.text.is_empty() && !self.composer.composing()
+            && let Some(reply) = self.quick_replies().into_iter().next()
+        {
+            self.composer = TextField::from_text(reply.text);
+            self.composer_typed(cx);
+            cx.stop_propagation();
+            return;
+        }
         // While the input service has a reading open, Enter picks a candidate and Escape
         // drops the reading: neither belongs to the message or to the run.
         let composing = self.composer.composing();
@@ -1758,6 +1769,30 @@ impl Shell {
             false if ide_only(&open.summary) => t("live.ide_only"),
             false => t("live.unsupported"),
         };
+        // The replies the last answer invites, while nothing is typed: the first one shows
+        // greyed in the field.
+        let replies = if self.composer.text.is_empty() { self.quick_replies() } else { Vec::new() };
+        let ghost = replies.first().map(|reply| reply.text.clone());
+        let ghost_shown = ghost.clone().map(|ghost| {
+            div()
+                .absolute()
+                .top_0()
+                .left(px(2.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_color(theme.text_muted)
+                .child(ghost)
+                .child(
+                    div()
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(px(10.5))
+                        .child("Tab"),
+                )
+        });
         // Lines wrap to the width of the field, and a text taller than it scrolls.
         let field = div()
             .id("composer-text")
@@ -1768,9 +1803,11 @@ impl Shell {
             .flex()
             .flex_col()
             .text_size(px(13.5))
-            .when(self.composer.text.is_empty() && !focused, |this| {
+            .relative()
+            .when(self.composer.text.is_empty() && !focused && ghost.is_none(), |this| {
                 this.child(div().text_color(theme.text_muted).child(placeholder))
             })
+            .children(ghost_shown)
             .when(!self.composer.text.is_empty() || focused, |this| {
                 let (text, layout) = text_field_wrapped(&self.composer, theme.text, theme.text, super::text_selection(&theme), theme.caret, 20., focused);
                 let move_layout = layout.clone();
@@ -1923,6 +1960,7 @@ impl Shell {
         let branch = self.render_branch_bar(&theme, cx);
         let failed = self.render_failed_turn(&theme, cx);
         let retry = self.render_retry(&theme, cx);
+        let replies = self.render_replies(&replies, &theme, cx);
         div()
             .id("composer-area")
             .flex_none()
@@ -1935,6 +1973,7 @@ impl Shell {
             .children(branch)
             .children(background)
             .children(queued)
+            .children(replies)
             .child(
                 div()
                     .id("composer")

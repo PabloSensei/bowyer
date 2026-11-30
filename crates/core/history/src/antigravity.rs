@@ -778,7 +778,7 @@ mod tests {
         ];
         let changes = parse(&steps).transcript.changes();
         let lines: Vec<(&str, u32, u32)> = changes.iter().map(|c| (c.path.as_str(), c.added, c.removed)).collect();
-        assert_eq!(lines, vec![("/w/new.md", 3, 0), ("/w/old.rs", 2, 1), ("/w/many.rs", 3, 2), ("/w/cut.rs", 0, 0)]);
+        assert_eq!(lines, vec![("/w/new.md", 3, 0), ("/w/old.rs", 2, 1), ("/w/many.rs", 2, 1), ("/w/cut.rs", 0, 0)]);
     }
 
     #[test]
