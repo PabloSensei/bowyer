@@ -281,6 +281,14 @@ fn sort_sessions(nodes: &mut [TreeNode], order: SortOrder, summaries: &HashMap<&
             }
             SortOrder::Title => a.label.to_lowercase().cmp(&b.label.to_lowercase()),
         })
+        // Sessions written at the same moment (a tool touching many files at once) keep one
+        // order: newer started first, then by title and key, never by the order of a map.
+        .then_with(|| {
+            let created = |s: Option<&&SessionSummary>| s.map_or(0, |s| s.created_ms);
+            created(sb).cmp(&created(sa))
+        })
+        .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+        .then_with(|| ka.cmp(&kb))
     });
 }
 
@@ -315,6 +323,51 @@ pub fn link_started(summaries: &[SessionSummary], started: &[(SessionKey, String
 
 /// The id of the group of pinned sessions, always first.
 pub const PINNED_GROUP: &str = "pinned";
+
+/// The id of the group of the sessions at work last, under the pinned ones.
+pub const RECENT_GROUP: &str = "recent";
+
+/// The `count` sessions at work last, newest first, as a group to put under the pinned
+/// one: a quick way back to them, while each stays in its place in the tree too. Pinned
+/// and hidden sessions are not in it, nor a session that hangs under another (an agent of
+/// it, a fork). Its rows have no children; `None` when there is nothing to show.
+pub fn recent_group(summaries: &[SessionSummary], placements: &HashMap<SessionKey, Placement>, count: usize, collapsed: &HashSet<String>) -> Option<TreeNode> {
+    if count == 0 {
+        return None;
+    }
+    let ids: HashSet<(&model::EnvId, &model::HarnessKind, &str)> = summaries.iter().map(|s| (&s.key.env, &s.key.harness, s.key.id.as_str())).collect();
+    let mut recent: Vec<&SessionSummary> = summaries
+        .iter()
+        .filter(|s| !placements.get(&s.key).is_some_and(|p| p.pinned || p.hidden))
+        .filter(|s| !s.parent.as_deref().is_some_and(|parent| ids.contains(&(&s.key.env, &s.key.harness, parent))))
+        .collect();
+    recent.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| b.created_ms.cmp(&a.created_ms)).then_with(|| a.key.cmp(&b.key)));
+    recent.truncate(count);
+    if recent.is_empty() {
+        return None;
+    }
+    let children: Vec<TreeNode> = recent
+        .into_iter()
+        .map(|summary| {
+            let mut node = session_node(summary, placements.get(&summary.key), &HashSet::new());
+            node.collapsed = false;
+            node
+        })
+        .collect();
+    let mut node = TreeNode {
+        kind: TreeNodeKind::Group(RECENT_GROUP.to_owned()),
+        label: "Recent".to_owned(),
+        detail: None,
+        collapsed: false,
+        pinned: false,
+        updated_ms: children.iter().map(|s| s.updated_ms).max().unwrap_or(0),
+        children,
+        start: None,
+        harness: None,
+    };
+    node.collapsed = collapsed.contains(&node.collapse_id());
+    Some(node)
+}
 
 /// The whole tree. `collapsed` holds the collapse ids of automatic groups the user closed
 /// and of sessions with children the user opened; folders keep their own state. Lists in
@@ -537,9 +590,14 @@ pub fn build_tree(
                 node
             })
             .collect();
-        nodes.sort_by(|a, b| match order {
-            SortOrder::Title => a.label.to_lowercase().cmp(&b.label.to_lowercase()),
-            _ => b.updated_ms.cmp(&a.updated_ms),
+        // Groups made from a map: ties go by name, so they never trade places by themselves.
+        nodes.sort_by(|a, b| {
+            match order {
+                SortOrder::Title => std::cmp::Ordering::Equal,
+                _ => b.updated_ms.cmp(&a.updated_ms),
+            }
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.collapse_id().cmp(&b.collapse_id()))
         });
         nodes
     }
@@ -630,6 +688,45 @@ pub fn flatten_visible(nodes: &[TreeNode]) -> Vec<(usize, &TreeNode)> {
 mod tests {
     use super::*;
     use crate::tests::summary;
+
+    /// The sessions at work last, newest first, without the pinned, the hidden and the ones
+    /// that hang under another; none when the user turned it off.
+    #[test]
+    fn projects_touched_at_one_moment_keep_their_order() {
+        // A tool that touched many session files at once leaves them the same time.
+        let summaries: Vec<SessionSummary> = ["/w/zeta", "/w/alpha", "/w/mid", "/w/beta", "/w/omega", "/w/gamma"]
+            .iter()
+            .enumerate()
+            .map(|(n, cwd)| summary(&format!("s{n}"), &format!("Session {n}"), cwd, 7))
+            .collect();
+        let order = || {
+            let tree = build_tree(&summaries, &[], &HashMap::new(), SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
+            tree.iter().map(|node| node.label.clone()).collect::<Vec<_>>()
+        };
+        let first = order();
+        assert_eq!(first, vec!["alpha", "beta", "gamma", "mid", "omega", "zeta"]);
+        for _ in 0..20 {
+            assert_eq!(order(), first, "the same tree every time it is built");
+        }
+    }
+
+    #[test]
+    fn recent_sessions_are_the_newest_of_the_tree() {
+        let mut summaries: Vec<SessionSummary> = (1..=8).map(|n| summary(&format!("s{n}"), &format!("Session {n}"), "/w/api", n)).collect();
+        summaries[7].parent = Some("s1".into()); // s8 is an agent of s1
+        let mut placements = HashMap::new();
+        placements.insert(summaries[6].key.clone(), Placement { pinned: true, ..Default::default() }); // s7
+        placements.insert(summaries[5].key.clone(), Placement { hidden: true, ..Default::default() }); // s6
+        placements.insert(summaries[4].key.clone(), Placement { title: Some("Named".into()), ..Default::default() }); // s5
+        let group = recent_group(&summaries, &placements, 3, &HashSet::new()).unwrap();
+        assert_eq!(group.kind, TreeNodeKind::Group(RECENT_GROUP.into()));
+        let labels: Vec<&str> = group.children.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, vec!["Named", "Session 4", "Session 3"]);
+        assert!(group.children.iter().all(|n| n.children.is_empty() && !n.collapsed));
+        assert!(recent_group(&summaries, &placements, 0, &HashSet::new()).is_none());
+        let closed: HashSet<String> = [format!("g:{RECENT_GROUP}")].into();
+        assert!(recent_group(&summaries, &placements, 3, &closed).unwrap().collapsed);
+    }
 
     #[test]
     fn folders_come_first_and_the_rest_groups_by_project() {

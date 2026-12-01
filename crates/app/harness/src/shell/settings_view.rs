@@ -148,6 +148,13 @@ impl Shell {
         cx.notify();
     }
 
+    fn set_recent_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.recent_count = count;
+        let _ = self.lib().set_setting("tree.recent", &count.to_string());
+        self.rebuild_rows();
+        cx.notify();
+    }
+
     pub(super) fn set_grouping(&mut self, grouping: Grouping, cx: &mut Context<Self>) {
         self.grouping = grouping;
         let _ = self.lib().set_setting("grouping", grouping.id());
@@ -386,10 +393,43 @@ impl Shell {
             cx,
             |this, option, cx| this.set_grouping(option, cx),
         );
+        let recent_count = self.recent_count;
+        let recents = choices(
+            "recent",
+            super::RECENT_CHOICES
+                .into_iter()
+                .map(|n| (if n == 0 { t("settings.recent_off").to_owned() } else { n.to_string() }, n == recent_count, n))
+                .collect(),
+            theme,
+            cx,
+            |this, n, cx| this.set_recent_count(n, cx),
+        );
+        let min = self.keep.min;
+        let compacts = choices(
+            "auto-compact",
+            super::auto_compact::THRESHOLDS
+                .into_iter()
+                .map(|usd| (if usd <= 0.0 { t("settings.recent_off").to_owned() } else { format!("${usd:.2}") }, (usd - min).abs() < 1e-9, usd))
+                .collect(),
+            theme,
+            cx,
+            |this, usd, cx| this.set_auto_compact_min(usd, cx),
+        );
+        let compact = self.keep.compact;
+        let then = choices(
+            "keep-compact",
+            vec![(t("keep.compact").to_owned(), compact, true), (t("keep.let_go").to_owned(), !compact, false)],
+            theme,
+            cx,
+            |this, compact, cx| this.set_keep_compact(compact, cx),
+        );
         vec![
             group(t("settings.sessions"), theme)
                 .child(row(t("settings.sort"), None, sorts, theme))
                 .child(row(t("settings.grouping"), Some(t("settings.grouping_hint")), groupings, theme))
+                .child(row(t("settings.recent"), Some(t("settings.recent_hint")), recents, theme))
+                .child(row(t("settings.auto_compact"), Some(t("settings.auto_compact_hint")), compacts, theme))
+                .child(row(t("settings.keep_compact"), Some(t("settings.keep_compact_hint")), then, theme))
                 .child(row(
                     t("tree.collapse_all"),
                     None,

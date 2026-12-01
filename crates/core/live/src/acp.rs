@@ -447,6 +447,8 @@ mod tests {
             drop_turn: None,
             fork_at: None,
             mcp_config: None,
+            chrome: false,
+            ping: false,
         }
     }
 

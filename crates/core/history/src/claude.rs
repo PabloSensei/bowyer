@@ -50,6 +50,22 @@ fn skipped(line: &str, files: bool) -> bool {
 /// each turn.
 const FILE_HISTORY: &str = "\"type\":\"file-history";
 
+/// The notice a compaction leaves in the conversation.
+const COMPACTED: &str = "Context compacted";
+
+/// How Claude Code starts the text of a skill it loads, sent as a user line.
+const SKILL_BODY: &str = "Base directory for this skill:";
+
+/// The text of a skill Claude Code loaded, from its user line.
+fn skill_body(value: &Value) -> Option<String> {
+    let text = match value.pointer("/message/content")? {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items.iter().find_map(|item| (item.get("type").and_then(Value::as_str) == Some("text")).then(|| item.get("text").and_then(Value::as_str)).flatten())?.to_owned(),
+        _ => return None,
+    };
+    text.trim_start().starts_with(SKILL_BODY).then_some(text)
+}
+
 /// What a scan learns from the lines it reads.
 #[derive(Default)]
 struct Facts {
@@ -439,6 +455,9 @@ pub struct ClaudeParser {
     post_compact: Option<(i64, u64)>,
     /// The last prompt and what came of it, to tell a turn the model never answered.
     last_prompt: Option<PromptTurn>,
+    /// When the last user line (a prompt or a tool's result) was written: the next call
+    /// was sent then.
+    last_input_ms: i64,
 }
 
 /// A prompt, the lines that hang under it, and whether the model answered any of them.
@@ -480,6 +499,18 @@ fn is_prompt(value: &Value) -> bool {
 }
 
 impl ClaudeParser {
+    /// The last call of the Skill tool since the last prompt, where the text of the skill it
+    /// loaded belongs.
+    fn last_skill_call(&self) -> Option<(usize, usize)> {
+        let prompt = self.transcript.entries.iter().rposition(|entry| entry.role == Role::User).map_or(0, |at| at + 1);
+        self.calls
+            .values()
+            .filter(|&&(entry, _)| entry >= prompt)
+            .filter(|&&(entry, block)| matches!(self.transcript.entries.get(entry).and_then(|e| e.blocks.get(block)), Some(Block::ToolCall { name, .. }) if name == "Skill"))
+            .max()
+            .copied()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -501,6 +532,11 @@ impl ClaudeParser {
             if let Some(usage) = usage {
                 if !self.calls_by_message.contains_key(&message_id) {
                     self.call_order.push(message_id.clone());
+                    // A new call: it went out with the user line before it.
+                    if usage.context() > 0 {
+                        let sent = if self.last_input_ms > 0 { self.last_input_ms } else { timestamp_ms };
+                        self.transcript.last_request_ms = Some(self.transcript.last_request_ms.map_or(sent, |last| last.max(sent)));
+                    }
                 }
                 self.calls_by_message.insert(message_id.clone(), (model.clone(), usage, timestamp_ms));
             }
@@ -536,6 +572,9 @@ impl ClaudeParser {
             }
         }
         "user" => {
+            if timestamp_ms > 0 && value.get("isSidechain").and_then(Value::as_bool) != Some(true) {
+                self.last_input_ms = timestamp_ms;
+            }
             // What a hook said to the model is not the user's: one quiet line, the same in a
             // turn that streams and in the history read again.
             if let Some(text) = hook_feedback(value) {
@@ -550,10 +589,45 @@ impl ClaudeParser {
                 });
                 return;
             }
+            // The text of a skill Claude Code loaded goes to the call of the skill, folded
+            // with it: the history marks it as meta, the stream of `claude -p` does not.
+            if let Some(body) = skill_body(value) {
+                let source = value.get("sourceToolUseID").or_else(|| value.get("source_tool_use_id")).and_then(Value::as_str);
+                let call = source.and_then(|id| self.calls.get(id).copied()).or_else(|| self.last_skill_call());
+                if let Some((entry, block)) = call
+                    && let Some(Block::ToolCall { result: slot, .. }) = self.transcript.entries[entry].blocks.get_mut(block)
+                {
+                    match slot {
+                        Some(result) => result.text = format!("{}\n\n{body}", result.text),
+                        None => *slot = Some(ToolResult { text: body, is_error: false }),
+                    }
+                } else {
+                    // A skill the user called by its command: a line that names it.
+                    let first = body.lines().next().unwrap_or_default();
+                    let name = first.trim_end().rsplit(['/', '\\']).next().unwrap_or_default();
+                    self.transcript.entries.push(Entry {
+                        id,
+                        role: Role::System,
+                        timestamp_ms,
+                        blocks: vec![Block::Notice { text: format!("⚙ Skill loaded: {name}") }],
+                        model: None,
+                        usage: None,
+                        compact_summary: false,
+                    });
+                }
+                return;
+            }
             if value.get("isMeta").and_then(Value::as_bool) == Some(true) {
                 return;
             }
-            let compact = value.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
+            // The history marks the summary a compaction leaves; the stream of `claude -p`
+            // only sends it right after the boundary as a user line that is no replay.
+            let after_boundary = self.transcript.entries.last().is_some_and(|last| {
+                last.role == Role::System && matches!(last.blocks.as_slice(), [Block::Notice { text }] if text == COMPACTED)
+            });
+            let compact = value.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+                || value.get("is_compact_summary").and_then(Value::as_bool) == Some(true)
+                || (after_boundary && value.get("isReplay").and_then(Value::as_bool) == Some(false));
             let content = value.pointer("/message/content").cloned().unwrap_or(Value::Null);
             // A slash command and what it printed come as tagged user text: a notice.
             if let Value::String(text) = &content
@@ -607,7 +681,13 @@ impl ClaudeParser {
                                     && let Some(Block::ToolCall { result: slot, .. }) =
                                         self.transcript.entries[entry].blocks.get_mut(block)
                                 {
-                                    *slot = Some(result);
+                                    // A skill's text that came first stays after the result.
+                                    *slot = Some(match slot.take() {
+                                        Some(body) if body.text.starts_with(SKILL_BODY) => {
+                                            ToolResult { text: format!("{}\n\n{}", result.text, body.text), is_error: result.is_error }
+                                        }
+                                        _ => result,
+                                    });
                                 }
                             }
                             _ => {}
@@ -641,7 +721,7 @@ impl ClaudeParser {
                     if let Some(tokens) = tokens {
                         self.post_compact = Some((timestamp_ms, tokens));
                     }
-                    Some("Context compacted".to_owned())
+                    Some(COMPACTED.to_owned())
                 }
                 "api_error" => value.get("content").and_then(Value::as_str).map(str::to_owned),
                 _ if value.get("level").and_then(Value::as_str) == Some("error") => {
@@ -968,6 +1048,39 @@ fn assistant_blocks(value: &Value) -> Vec<Block> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The text of a skill Claude Code loads folds into the call of the skill, from the
+    /// stream (no meta mark) and from the history (meta, after the result).
+    #[test]
+    fn a_skill_text_folds_into_its_call() {
+        let lines = [
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"find earbuds"}}"#,
+            r#"{"type":"assistant","uuid":"a1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_s","name":"Skill","input":{"skill":"shop"}}]}}"#,
+            r#"{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_s","content":"Launching skill: shop"}]}}"#,
+            r#"{"type":"user","uuid":"u3","message":{"role":"user","content":[{"type":"text","text":"Base directory for this skill: /home/u/.claude/skills/shop\n\n# Shop\nLong rules."}]}}"#,
+        ];
+        let mut parser = ClaudeParser::default();
+        for line in lines {
+            parser.feed(&serde_json::from_str(line).unwrap());
+        }
+        let transcript = parser.snapshot();
+        let users = transcript.entries.iter().filter(|entry| entry.role == Role::User).count();
+        assert_eq!(users, 1, "only the prompt is the user's");
+        let result = transcript.entries.iter().flat_map(|entry| &entry.blocks).find_map(|block| match block {
+            Block::ToolCall { name, result, .. } if name == "Skill" => result.clone(),
+            _ => None,
+        });
+        let text = result.unwrap().text;
+        assert!(text.starts_with("Launching skill: shop") && text.contains("Long rules."), "{text}");
+
+        // A skill called by its command has no call: a short line names it.
+        let mut parser = ClaudeParser::default();
+        parser.feed(&serde_json::from_str(r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}"#).unwrap());
+        parser.feed(&serde_json::from_str(r#"{"type":"user","uuid":"u2","isMeta":true,"message":{"role":"user","content":"Base directory for this skill: C:\\Users\\u\\.claude\\skills\\shop\n\n# Shop"}}"#).unwrap());
+        let last = parser.snapshot().entries.last().cloned().unwrap();
+        assert!(matches!(last.blocks.as_slice(), [Block::Notice { text }] if text == "⚙ Skill loaded: shop"), "{last:?}");
+    }
+
     use super::*;
     use envs::LocalEnvironment;
     use test_support::TempDir;
@@ -1189,6 +1302,30 @@ mod tests {
         let after = r#"{"type":"assistant","message":{"id":"m9","model":"claude-opus-5-5","content":[{"type":"text","text":"Next."}],"usage":{"input_tokens":3,"output_tokens":2,"cache_read_input_tokens":12000,"cache_creation_input_tokens":0}},"timestamp":"2026-11-01T10:06:00.000Z"}"#;
         let answered = parse_transcript(&format!("{SESSION}{boundary}\n{after}\n"));
         assert_eq!(answered.last_usage.map(|u| u.context()), Some(12003), "a later call measures it again");
+    }
+
+    /// The summary a compaction leaves folds away in a streaming turn as it does in the
+    /// history: the stream sends it after the boundary, unmarked but for `isReplay: false`.
+    #[test]
+    fn a_streamed_compaction_summary_folds_like_the_history_one() {
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":50021,"post_tokens":10066},"session_id":"s"}"#;
+        let summary = r#"{"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation."},"session_id":"s","isReplay":false}"#;
+        let streamed = parse_transcript(&format!("{SESSION}{boundary}
+{summary}
+"));
+        let last = streamed.entries.last().unwrap();
+        assert!(last.compact_summary, "{last:?}");
+        // A prompt the user sends later is a prompt, compaction or not.
+        let prompt = r#"{"type":"user","message":{"role":"user","content":"Go on."},"session_id":"s","isReplay":true}"#;
+        let later = parse_transcript(&format!("{SESSION}{boundary}
+{summary}
+{prompt}
+"));
+        assert!(!later.entries.last().unwrap().compact_summary);
+        // The history's own mark still counts.
+        let marked = r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"Summary."},"timestamp":"2026-11-01T10:05:01.000Z"}"#;
+        assert!(parse_transcript(&format!("{SESSION}{marked}
+")).entries.last().unwrap().compact_summary);
     }
 
     #[test]

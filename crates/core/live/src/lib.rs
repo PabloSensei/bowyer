@@ -12,6 +12,7 @@
 //! quoting touches it. A turn ends when the process exits; [`Turn::stop`] ends it early,
 //! with every process it started.
 
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -92,6 +93,29 @@ pub struct TurnSpec {
     /// It holds a token, so it goes into a file only the user can read, never into the
     /// command line every user of the host can see.
     pub mcp_config: Option<McpConfig>,
+    /// Claude Code on this computer with its browser tools (`--chrome`): Claude in Chrome
+    /// connects at start-up in `-p` only when asked, whatever the user's default says.
+    pub chrome: bool,
+    /// A Claude Code call that only keeps the session's prompt cache: the session is read
+    /// and nothing of the call is written to it (`--no-session-persistence`).
+    pub ping: bool,
+}
+
+/// Whether the user turned Claude in Chrome on by default for Claude Code on this computer
+/// (`claudeInChromeDefaultEnabled` in `~/.claude.json`, or the one of `CLAUDE_CONFIG_DIR`).
+pub fn claude_chrome_default() -> bool {
+    let file = match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) => std::path::PathBuf::from(dir).join(".claude.json"),
+        None => match std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+            Some(home) => std::path::PathBuf::from(home).join(".claude.json"),
+            None => return false,
+        },
+    };
+    std::fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|config| config.get("claudeInChromeDefaultEnabled").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// The MCP config of a turn on a host.
@@ -158,6 +182,9 @@ pub enum LiveEvent {
     /// The harness could not reach its model and tries again (Claude's `api_retry`); `None`
     /// once the model answers.
     Retrying(Option<ApiRetry>),
+    /// A call of the main conversation started to answer, with what it read and wrote of
+    /// the prompt (Claude's `message_start`).
+    Call(Usage),
     Finished { ok: bool, error: Option<String> },
 }
 
@@ -348,6 +375,13 @@ pub fn command_line(spec: &TurnSpec) -> io::Result<(String, Vec<String>)> {
             if claude_answered(spec) {
                 // Questions come as `control_request` lines, answers go on standard input.
                 args.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+            }
+            // The browser is the one of this computer: a host has none of the user's.
+            if spec.chrome && spec.ssh.is_none() {
+                args.push("--chrome".into());
+            }
+            if spec.ping {
+                args.push("--no-session-persistence".into());
             }
             "claude"
         }
@@ -859,6 +893,12 @@ fn read_claude(
     let mut own_seen = false;
     // A call to the model failed and is tried again: the window says so until it answers.
     let mut retrying = false;
+    // When the last call went out, by this computer's clock: the stream's lines may carry
+    // no time. A call goes out after the prompt or a tool's result, and its message shows
+    // a new id.
+    let mut input_ms = started;
+    let mut request_ms: Option<i64> = None;
+    let mut message_ids: HashSet<String> = HashSet::new();
     for line in lines {
         let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
         if !named && let Some(id) = value.get("session_id").and_then(Value::as_str) {
@@ -927,11 +967,27 @@ fn read_claude(
                 .map(str::to_owned)
                 .or_else(|| Some("the turn failed".into()));
         }
+        let main_line = value.get("parent_tool_use_id").is_none_or(Value::is_null);
+        if main_line && kind == "user" {
+            input_ms = now_ms();
+        }
+        let message_id = match kind {
+            "assistant" => value.pointer("/message/id").and_then(Value::as_str),
+            "stream_event" if value.pointer("/event/type").and_then(Value::as_str) == Some("message_start") => value.pointer("/event/message/id").and_then(Value::as_str),
+            _ => None,
+        };
+        if main_line && let Some(id) = message_id.filter(|id| !id.is_empty()) && message_ids.insert(id.to_owned()) {
+            request_ms = Some(input_ms);
+            if let Some(usage) = value.pointer("/event/message/usage").or_else(|| value.pointer("/message/usage")) {
+                let _ = sender.unbounded_send(LiveEvent::Call(call_usage(usage)));
+            }
+        }
         if kind == "stream_event" {
             // A subagent streams too: its words are not the answer of this turn.
             let subagent = value.get("parent_tool_use_id").is_some_and(|id| !id.is_null());
             if !subagent && take_partial(&mut partial, &value) {
                 let mut turn = parser.snapshot();
+                turn.last_request_ms = request_ms.or(turn.last_request_ms);
                 turn.entries.insert(0, prompt_entry(prompt, started));
                 let _ = sender.unbounded_send(LiveEvent::Update(with_partial(turn, &partial, now_ms())));
             }
@@ -946,10 +1002,23 @@ fn read_claude(
         }
         parser.feed(&without_subagent_words(value));
         let mut turn = parser.snapshot();
+        turn.last_request_ms = request_ms.or(turn.last_request_ms);
         turn.entries.insert(0, prompt_entry(prompt, started));
         let _ = sender.unbounded_send(LiveEvent::Update(turn));
     }
     error
+}
+
+/// The usage of a call as the API gives it.
+fn call_usage(usage: &Value) -> Usage {
+    let field = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+    Usage {
+        input: field("input_tokens"),
+        output: field("output_tokens"),
+        cache_read: field("cache_read_input_tokens"),
+        cache_write: field("cache_creation_input_tokens"),
+        cache_write_long: usage.pointer("/cache_creation/ephemeral_1h_input_tokens").and_then(Value::as_u64).unwrap_or(0),
+    }
 }
 
 /// A line of the turn with only what the main conversation says. A subagent's lines come
@@ -1327,6 +1396,8 @@ mod tests {
             drop_turn: None,
             fork_at: None,
             mcp_config: None,
+            chrome: false,
+            ping: false,
         }
     }
 
@@ -1653,6 +1724,47 @@ mod tests {
         assert_eq!(sent["type"], "control_request");
         assert_eq!(sent["request"], json!({"subtype": "stop_task", "task_id": "b58"}));
         assert_eq!(stop.stop_command("toolu_2", None).unwrap_err().kind(), io::ErrorKind::NotFound, "an unknown call has nothing to stop");
+    }
+
+    /// Claude Code here takes its browser tools when asked; on a host it never does.
+    #[test]
+    fn claude_takes_chrome_only_here_and_when_asked() {
+        let mut claude = spec(HarnessKind::Claude);
+        let chrome = |spec: &TurnSpec| command_line(spec).unwrap().1.iter().any(|arg| arg == "--chrome");
+        assert!(!chrome(&claude));
+        claude.chrome = true;
+        assert!(chrome(&claude));
+        claude.ssh = Some(envs::SshEnvironment::new("dev-vm"));
+        assert!(!chrome(&claude), "a host has no browser of the user's");
+        let mut codex = spec(HarnessKind::Codex);
+        codex.chrome = true;
+        assert!(!chrome(&codex));
+    }
+
+    /// A ping keeps nothing in the session, and its call shows what it read from the cache
+    /// as soon as the answer starts.
+    #[test]
+    fn a_ping_is_not_kept_and_shows_its_call() {
+        let mut claude = spec(HarnessKind::Claude);
+        let kept = |spec: &TurnSpec| !command_line(spec).unwrap().1.iter().any(|arg| arg == "--no-session-persistence");
+        assert!(kept(&claude));
+        claude.ping = true;
+        assert!(!kept(&claude));
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":2,"cache_read_input_tokens":35870,"cache_creation_input_tokens":135,"cache_creation":{"ephemeral_1h_input_tokens":135},"output_tokens":4}}}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":2}}}}"#,
+        ]
+        .map(String::from);
+        let (sender, mut events) = unbounded();
+        read_claude(lines.into_iter(), &[Block::Text { text: "ping".into() }], &sender, &claude_ask::Input::closed(), &claude_ask::Tasks::default());
+        let mut calls = Vec::new();
+        while let Ok(Some(event)) = events.try_next() {
+            if let LiveEvent::Call(usage) = event {
+                calls.push(usage);
+            }
+        }
+        assert_eq!(calls, vec![Usage { input: 2, output: 4, cache_read: 35_870, cache_write: 135, cache_write_long: 135 }], "one event per call");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use ui_kit::*;
 use super::{MONO, Shell, now_ms, section_body};
 use crate::i18n::t;
 
-fn money(usd: f64) -> String {
+pub(super) fn money(usd: f64) -> String {
     match usd {
         u if u >= 100.0 => format!("${u:.0}"),
         u if u >= 1.0 => format!("${u:.2}"),
@@ -56,7 +56,8 @@ impl Shell {
             if let Some(cost) = turn.cost_usd {
                 *reported.get_or_insert(0.0) += cost;
             }
-            last_call = turn.last_call_ms.or(last_call);
+            // The stream's lines may carry no time (0): the request time is by this clock.
+            last_call = turn.last_request_ms.or(turn.last_call_ms.filter(|ms| *ms > 0)).or(last_call);
             context = turn.last_usage.map_or(context, |u| u.context());
         }
         let (computed, complete) = pricing::session_cost(&buckets);
@@ -112,6 +113,10 @@ impl Shell {
             sum
         };
         let long_cache = total_usage.cache_write_long > 0;
+        // A ping of the window read the cache later than the session's last call.
+        if let Some(pinged) = self.last_ping(&open.summary.key) {
+            last_call = Some(last_call.map_or(pinged, |last| last.max(pinged)));
+        }
         let state = last_call.and_then(|last| pricing::cache_state(&model, &total_usage, last, now_ms()));
         let (cache_text, cache_color, warm) = match state {
             Some(CacheState::Warm { left_ms, ttl_ms }) => (
@@ -128,6 +133,36 @@ impl Shell {
             None => (t("cache.unknown").to_owned(), Some(theme.text_muted), None),
         };
         rows.push(row(t("cache"), cache_text, cache_color).into_any_element());
+        // A Claude session on a cache with a known life: its switch of the compaction before
+        // the cache goes, and what is planned.
+        let key = open.summary.key.clone();
+        if key.harness == model::HarnessKind::Claude && !key.id.is_empty() && warm.is_some() {
+            let on = self.auto_compact_min_for(&key) > 0.0;
+            let toggled = key.clone();
+            rows.push(
+                checkbox_row("auto-compact-session", t("settings.auto_compact"), on, &theme)
+                    .text_size(px(12.))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_session_auto_compact(&toggled, !on, cx)))
+                    .into_any_element(),
+            );
+            if on {
+                match self.planned_compact(&key) {
+                    Some(planned) => {
+                        let left = (planned.starts_ms - now_ms()).max(0);
+                        let chain = &planned.chain;
+                        let mut text = match planned.step {
+                            super::auto_compact::Step::Ping => t("autocompact.ping").replace("{time}", &duration(left)),
+                            super::auto_compact::Step::Compact => t("autocompact.plan").replace("{time}", &duration(left)).replace("{usd}", &money(chain.bet.saving())),
+                        };
+                        if chain.pings > 0 {
+                            text.push_str(&t("autocompact.so_far").replace("{n}", &chain.pings.to_string()).replace("{usd}", &money(chain.spent)));
+                        }
+                        rows.push(row(t("autocompact.label"), text, Some(theme.accent)).into_any_element());
+                    }
+                    None => rows.push(div().pl(px(22.)).text_size(px(11.)).text_color(theme.text_muted).child(self.compact_wait_reason(&key)).into_any_element()),
+                }
+            }
+        }
 
         let both = |f: &dyn Fn(bool) -> Option<f64>| -> Option<String> {
             match warm {

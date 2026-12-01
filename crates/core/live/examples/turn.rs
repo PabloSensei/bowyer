@@ -45,6 +45,8 @@ fn main() {
         }),
         fork_at: None,
         mcp_config: None,
+        chrome: false,
+        ping: false,
     };
     let started = Instant::now();
     let mut turn = start(spec).expect("start");
@@ -66,6 +68,7 @@ fn main() {
             }
             Some(LiveEvent::Retrying(retry)) => println!("{:>6}ms retrying {retry:?}", started.elapsed().as_millis()),
             Some(LiveEvent::Heard) => println!("{:>6}ms heard", started.elapsed().as_millis()),
+            Some(LiveEvent::Call(usage)) => println!("{:>6}ms call {usage:?}", started.elapsed().as_millis()),
             Some(LiveEvent::Permission(ask)) => {
                 let wanted = std::env::var("BOWYER_ANSWER").unwrap_or_else(|_| "allow_once".into());
                 let choice = ask.options.iter().find(|(_, kind, _)| *kind == wanted).map(|(id, _, _)| id.clone());

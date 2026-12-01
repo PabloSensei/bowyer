@@ -385,6 +385,10 @@ pub struct Transcript {
     pub usage_by_model: Vec<(String, Usage)>,
     /// When the last model call answered, for the state of the prompt cache.
     pub last_call_ms: Option<i64>,
+    /// When the last model call was sent: the prompt cache lives from then, not from the
+    /// end of its answer, which a long answer puts a minute later.
+    #[serde(default)]
+    pub last_request_ms: Option<i64>,
     /// Tokens per UTC day (days since the Unix epoch) and bucket, to sum a part of the
     /// session such as this month's.
     #[serde(default)]

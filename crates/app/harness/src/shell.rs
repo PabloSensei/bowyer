@@ -30,6 +30,7 @@ use crate::rerank;
 use crate::markdown::{Inline, MdBlock, Rich};
 
 mod composer;
+mod auto_compact;
 mod replies;
 pub(crate) use composer::picture_of_base64;
 mod change_tree;
@@ -279,6 +280,9 @@ struct Row {
     /// Inside the card of a group of the tree's first level (an environment, the pinned
     /// sessions): whether the row opens it and whether it closes it.
     block: Option<Block>,
+    /// The group of recent sessions or one of its rows: a copy of a session that is in its
+    /// place in the tree too, so nothing is dropped there.
+    recent: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -373,6 +377,9 @@ struct OpenSession {
     git: Option<GitInfo>,
     /// When the last model call answered, for the state of the prompt cache.
     last_call_ms: Option<i64>,
+    /// When the last model call went out, and what it read: the cache kept while away.
+    last_request_ms: Option<i64>,
+    last_usage: Option<model::Usage>,
     /// Tokens per price bucket, for the cost.
     usage_by_model: Vec<(String, model::Usage)>,
     /// A Claude session that grew while open keeps its reader, so the next growth reads
@@ -599,6 +606,10 @@ pub struct Shell {
     updates: update_view::UpdateState,
     sort: SortOrder,
     grouping: Grouping,
+    /// How many sessions the group of recent ones shows under the pinned ones; 0 hides it.
+    recent_count: usize,
+    /// The prompt caches of sessions kept while the user is away.
+    keep: auto_compact::Keep,
     rows: Vec<Row>,
     tree_scroll: UniformListScrollHandle,
     scanning: usize,
@@ -796,6 +807,12 @@ pub struct Shell {
     /// A session to open as soon as a scan has it: the one a new turn just created.
     pending_open: Option<SessionKey>,
     extensions_open: bool,
+    /// When a press outside the panel closed it, so the click on its button does not open
+    /// it again at once.
+    extensions_closed_at: Option<std::time::Instant>,
+    extensions_scroll: ScrollHandle,
+    /// Frames asked again to learn whether the open list scrolls.
+    extensions_measures: u8,
     theme_editor: Option<theme_editor::ThemeEditor>,
     extensions: Option<Result<Vec<Extension>, String>>,
     /// The session place `extensions` is (or is being read) for: its environment, harness
@@ -852,6 +869,13 @@ impl Shell {
         } else {
             library.setting("grouping").map_or_else(Grouping::default, |id| Grouping::from_id(&id))
         };
+        let recent_count = library.setting("tree.recent").and_then(|n| n.parse().ok()).unwrap_or(DEFAULT_RECENT);
+        // Off unless the user turns it on: a compaction keeps only a summary of the talk.
+        let keep = auto_compact::Keep::new(
+            library.setting("live.auto_compact").and_then(|n| n.parse().ok()).unwrap_or(0.0),
+            library.setting("live.keep_compact").is_none_or(|on| on != "0"),
+            library.setting("live.auto_compact_sessions").and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
+        );
         let ranker = library.setting("rerank.model").map_or(rerank::Ranker::Haiku, |value| rerank::Ranker::from_setting(&value));
         let collapsed = library
             .setting("collapsed")
@@ -879,6 +903,8 @@ impl Shell {
             updates: Default::default(),
             sort,
             grouping,
+            recent_count,
+            keep,
             rows: Vec::new(),
             tree_scroll: UniformListScrollHandle::new(),
             scanning: 0,
@@ -995,6 +1021,9 @@ impl Shell {
             footer_anchors: Default::default(),
             pending_open: None,
             extensions_open: false,
+            extensions_closed_at: None,
+            extensions_scroll: ScrollHandle::new(),
+            extensions_measures: 0,
             theme_editor: None,
             extensions: None,
             extensions_of: None,
@@ -1200,22 +1229,36 @@ impl Shell {
                         start: None,
                         harness: None,
                         block: None,
+                        recent: false,
                     })
                 })
                 .collect();
             return;
         }
-        let tree =
+        let mut tree =
             build_tree(&library::link_started(&self.summaries, &self.started), &self.folders, &self.placements, self.sort, self.grouping, &self.collapsed, &self.show_all);
+        // The sessions at work last, under the pinned ones.
+        if let Some(recent) = library::recent_group(&self.summaries, &self.placements, self.recent_count, &self.collapsed) {
+            let at = usize::from(tree.first().is_some_and(|node| node.kind == TreeNodeKind::Group(library::PINNED_GROUP.to_owned())));
+            tree.insert(at, recent);
+        }
+        let mut in_recent = false;
         let turns: HashMap<&SessionKey, model::TurnState> =
             self.summaries.iter().filter_map(|s| s.turn.map(|turn| (&s.key, turn))).collect();
         self.rows = flatten_visible(&tree)
             .into_iter()
             .map(|(depth, node): (usize, &TreeNode)| Row {
+                recent: {
+                    if depth == 0 {
+                        in_recent = node.kind == TreeNodeKind::Group(library::RECENT_GROUP.to_owned());
+                    }
+                    in_recent
+                },
                 depth,
                 kind: node.kind.clone(),
                 label: match &node.kind {
                     TreeNodeKind::Group(id) if id == library::PINNED_GROUP => t("group.pinned").into(),
+                    TreeNodeKind::Group(id) if id == library::RECENT_GROUP => t("group.recent").into(),
                     // The group of the local environment, alone or around its harnesses.
                     TreeNodeKind::Group(id) if id == model::EnvId::LOCAL => t("group.local").into(),
                     TreeNodeKind::More(_, hidden) => t("tree.show_more").replace("{n}", &hidden.to_string()).into(),
@@ -1243,8 +1286,9 @@ impl Shell {
     /// Closes every folder, group and opened session; opens the folders and groups again when
     /// all of them are closed already.
     fn toggle_collapse_all(&mut self, cx: &mut Context<Self>) {
-        let tree =
+        let mut tree =
             build_tree(&self.summaries, &self.folders, &self.placements, self.sort, self.grouping, &HashSet::new(), &HashSet::new());
+        tree.extend(library::recent_group(&self.summaries, &self.placements, self.recent_count, &HashSet::new()));
         let groups: Vec<String> = tree
             .iter()
             .filter(|node| matches!(node.kind, TreeNodeKind::Group(_)))
@@ -1317,11 +1361,18 @@ impl Shell {
         cx.notify();
     }
 
+    /// The row of a session in its place in the tree, not its copy among the recent ones
+    /// (unless that copy is the only row of it shown).
+    fn tree_row_of(&self, key: &SessionKey) -> Option<usize> {
+        let of = |row: &Row| row.kind == TreeNodeKind::Session(key.clone());
+        self.rows.iter().position(|row| of(row) && !row.recent).or_else(|| self.rows.iter().position(of))
+    }
+
     /// The open session in the tree: opened up to it, selected and scrolled into view.
     fn show_selected_in_tree(&mut self) {
         let Some(key) = self.selected.clone() else { return };
         self.reveal_in_tree(&key);
-        if let Some(ix) = self.rows.iter().position(|row| row.kind == TreeNodeKind::Session(key.clone())) {
+        if let Some(ix) = self.tree_row_of(&key) {
             self.tree_scroll.scroll_to_item(ix, ScrollStrategy::Center);
         }
     }
@@ -1553,6 +1604,8 @@ impl Shell {
                 open.usage = transcript.total_usage;
                 open.cost_usd = transcript.cost_usd;
                 open.last_call_ms = transcript.last_call_ms;
+                open.last_request_ms = transcript.last_request_ms;
+                open.last_usage = transcript.last_usage;
                 open.usage_by_model = transcript.usage_by_model.clone();
                 open.breakdown = breakdown;
                 open.breakdown.take_memory(open.memory_tokens);
@@ -1560,6 +1613,8 @@ impl Shell {
                 open.tasks = tasks;
                 open.turns = Arc::new(turns);
                 open.failed = transcript.failed_turn.clone();
+                // A turn that ran elsewhere: its cache kept from here, if asked.
+                this.keep_from_history(cx);
                 cx.notify();
             })
             .ok();
@@ -2148,6 +2203,8 @@ impl Shell {
                             usage: loaded.transcript.total_usage,
                             cost_usd: loaded.transcript.cost_usd,
                             last_call_ms: loaded.transcript.last_call_ms,
+                            last_request_ms: loaded.transcript.last_request_ms,
+                            last_usage: loaded.transcript.last_usage,
                             usage_by_model: loaded.transcript.usage_by_model.clone(),
                             items: Arc::new(loaded.items),
                             list,
@@ -2169,6 +2226,8 @@ impl Shell {
                         this.extensions_of = None;
                         this.look_for_ide(cx);
                         this.look_at_plan(false, cx);
+                        // A session whose cache is kept while away, its last turn run elsewhere.
+                        this.keep_from_history(cx);
                         cx.spawn(async move |this, cx| {
                             let git = git_task.await;
                             this.update(cx, |this, cx| {
@@ -2540,6 +2599,10 @@ impl Shell {
     /// Moves a dragged session or folder onto a row: into a folder, before a session, or
     /// out to the top level over a group.
     fn drop_on(&mut self, item: &DragItem, target: &Row, cx: &mut Context<Self>) {
+        // The recent sessions are copies of rows that are in the tree too: nothing goes there.
+        if target.recent {
+            return;
+        }
         // A pinned session stays on top wherever it is filed: dragged out of the pinned
         // group, it is unpinned so it shows where it was dropped.
         let into_pinned = match &target.kind {
@@ -2620,7 +2683,13 @@ impl Shell {
     }
 
     fn toggle_extensions(&mut self, cx: &mut Context<Self>) {
+        // The press on the button closed the panel already (a press outside it): the click
+        // that follows must not open it again.
+        if self.extensions_closed_at.take().is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500)) {
+            return;
+        }
         self.extensions_open = !self.extensions_open;
+        self.extensions_measures = 0;
         // Opened again, the panel reads again: a server added since then shows.
         if self.extensions_open {
             self.extensions_of = None;
@@ -2641,6 +2710,14 @@ impl Shell {
             self.extensions_of = place;
             self.load_extensions(cx);
         }
+    }
+
+    /// Reads the open session's extensions again: a skill or server added since shows.
+    fn reload_extensions(&mut self, cx: &mut Context<Self>) {
+        self.extensions = None;
+        self.extensions_measures = 0;
+        self.load_extensions(cx);
+        cx.notify();
     }
 
     fn load_extensions(&mut self, cx: &mut Context<Self>) {
@@ -2665,11 +2742,19 @@ impl Shell {
     }
 
     fn toggle_extension(&mut self, extension: &Extension, cx: &mut Context<Self>) {
-        if extension.kind != ExtensionKind::Plugin || !extension.toggleable {
+        if !extension.toggleable {
             return;
         }
         let home = LocalEnvironment::new().home().unwrap_or_default();
-        match extensions::set_claude_plugin(&home, &extension.name, !extension.enabled) {
+        let result = match extension.kind {
+            ExtensionKind::Plugin => extensions::set_claude_plugin(&home, &extension.name, !extension.enabled),
+            ExtensionKind::Skill => {
+                let cwd = self.extensions_of.as_ref().and_then(|(_, _, cwd)| cwd.clone());
+                extensions::set_claude_skill(&home, cwd.as_deref(), extension.scope, &extension.name, !extension.enabled)
+            }
+            ExtensionKind::Mcp => return,
+        };
+        match result {
             Ok(()) => {
                 self.status = Some(format!("{} → {}", extension.name, if extension.enabled { "off" } else { "on" }));
                 self.load_extensions(cx);
@@ -2722,7 +2807,7 @@ impl Shell {
             self.save_collapsed();
         }
         self.rebuild_rows();
-        if let Some(ix) = self.rows.iter().position(|row| row.kind == TreeNodeKind::Session(key.clone())) {
+        if let Some(ix) = self.tree_row_of(&key) {
             self.tree_scroll.scroll_to_item(ix, ScrollStrategy::Center);
         }
         cx.notify();
@@ -3254,6 +3339,7 @@ impl Shell {
                 let lead = match id.as_str() {
                     _ if !head => div().into_any_element(),
                     library::PINNED_GROUP => icon_sized("general/pin", 14., &theme).into_any_element(),
+                    library::RECENT_GROUP => icon_sized("general/history", 14., &theme).into_any_element(),
                     model::EnvId::LOCAL => icon_sized("own/computer", 14., &theme).into_any_element(),
                     id if id.starts_with("ssh:") => icon_sized("toolwindows/services", 14., &theme).into_any_element(),
                     id => match HarnessKind::from_id(id) {
@@ -3647,7 +3733,7 @@ impl Shell {
             .size_full();
         let list = scrollable("conversation-scroll", &open.list, list, &theme, window, cx).size_full();
         let jump_down = self.render_jump_down(&open.list, &theme, cx);
-        let extensions = self.extensions_open.then(|| self.render_extensions(cx));
+        let extensions = self.extensions_open.then(|| self.render_extensions(window, cx));
         let preview = self
             .render_commit_view(cx)
             .or_else(|| self.render_diff(cx))
@@ -3668,74 +3754,138 @@ impl Shell {
             .child(composer)
     }
 
-    fn render_extensions(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.want_extensions(cx);
         let theme = *cx.global::<Theme>();
         let connected = matches!(&self.extensions, Some(Ok(list)) if list.iter().any(|e| e.kind == ExtensionKind::Mcp && e.name == "bowyer"));
         let harness = self.open.as_ref().map(|open| open.summary.key.harness.clone());
         let memory = harness.and_then(|harness| self.render_memory_block(&harness, connected, cx));
+        let row = |ix: usize, extension: &Extension, cx: &mut Context<Self>| {
+            let item = extension.clone();
+            div()
+                .id(("ext", ix))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .hover(|style| style.bg(theme.selection_hover))
+                .child(switch(extension.enabled, extension.toggleable, &theme))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().truncate().child(extension.name.clone()))
+                        .child(div().text_size(px(11.)).text_color(theme.text_muted).truncate().child(if extension.detail.is_empty() {
+                            extension.scope.to_owned()
+                        } else {
+                            format!("{} · {}", extension.scope, extension.detail)
+                        })),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_extension(&item, cx)))
+        };
         let body: AnyElement = match &self.extensions {
             None => div().p(px(12.)).text_color(theme.text_muted).child(t("loading")).into_any_element(),
             Some(Err(error)) => div().p(px(12.)).text_color(theme.error).child(error.clone()).into_any_element(),
             Some(Ok(list)) if list.is_empty() => {
                 div().p(px(12.)).text_color(theme.text_muted).child(t("no_results")).into_any_element()
             }
-            Some(Ok(list)) => div()
-                .flex()
-                .flex_col()
-                .children(list.iter().enumerate().map(|(ix, extension)| {
-                    let item = extension.clone();
-                    div()
-                        .id(("ext", ix))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(6.))
-                        .hover(|style| style.bg(theme.selection_hover))
-                        .child(switch(extension.enabled, extension.toggleable, &theme))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .flex_1()
-                                .child(div().truncate().child(extension.name.clone()))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(theme.text_muted)
-                                        .truncate()
-                                        .child(format!(
-                                            "{} · {}{}",
-                                            if extension.kind == ExtensionKind::Mcp { "MCP" } else { "plugin" },
-                                            extension.scope,
-                                            if extension.detail.is_empty() { String::new() } else { format!(" · {}", extension.detail) }
-                                        )),
-                                ),
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_extension(&item, cx)))
-                }))
-                .into_any_element(),
+            Some(Ok(list)) => {
+                // In groups with their counts, so a long list shows how much of it there is.
+                let mut column = div().flex().flex_col();
+                for (kind, title) in [(ExtensionKind::Mcp, t("ext.servers")), (ExtensionKind::Plugin, t("ext.plugins")), (ExtensionKind::Skill, t("ext.skills"))] {
+                    let items: Vec<(usize, &Extension)> = list.iter().enumerate().filter(|(_, extension)| extension.kind == kind).collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    column = column.child(
+                        div()
+                            .px(px(10.))
+                            .pt(px(10.))
+                            .pb(px(2.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child(format!("{title} · {}", items.len())),
+                    );
+                    for (ix, extension) in items {
+                        column = column.child(row(ix, extension, cx));
+                    }
+                }
+                column.into_any_element()
+            }
         };
+        // The list scrolls under the header, with a bar, and fades at the bottom while more
+        // of it is below.
+        let room = (window.viewport_size().height - px(300.)).max(px(260.));
+        let scroll = self.extensions_scroll.clone();
+        let max = scroll.max_offset().y;
+        let more_below = max > px(1.) && -scroll.offset().y < max - px(2.);
+        // The first frame lays the list out; the next one knows whether it scrolls.
+        if max <= px(1.) && self.extensions.as_ref().is_some_and(|list| list.is_ok()) && self.extensions_measures < 2 {
+            self.extensions_measures += 1;
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+        let inner = div()
+            .id("extensions-list")
+            .max_h(room)
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .px(px(6.))
+            .pb(px(6.))
+            .on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| cx.notify()))
+            .children(memory)
+            .child(body);
+        let fade = more_below.then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(36.))
+                .rounded_b(px(12.))
+                .bg(linear_gradient(180., linear_color_stop(theme.popup_bg.opacity(0.), 0.), linear_color_stop(theme.popup_bg, 1.)))
+        });
+        let area = scrollable("extensions-scroll", &scroll, inner, &theme, window, cx).children(fade);
         div()
             .id("extensions")
             .absolute()
             .top(px(8.))
             .right(px(12.))
             .w(px(380.))
-            .max_h(px(460.))
-            .overflow_y_scroll()
-            .p(px(6.))
+            .flex()
+            .flex_col()
+            .pt(px(6.))
             .rounded(px(12.))
             .bg(theme.popup_bg)
             .border_1()
             .border_color(theme.popup_border)
             .shadow(popup_shadow(&theme))
-            .child(div().px(px(10.)).py(px(6.)).font_weight(FontWeight::SEMIBOLD).child(t("mcp")))
-            .children(memory)
-            .child(body)
+            .occlude()
+            // A press anywhere else in the window closes it.
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.extensions_open = false;
+                this.extensions_closed_at = Some(std::time::Instant::now());
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl(px(16.))
+                    .pr(px(10.))
+                    .pb(px(4.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t("mcp")))
+                    .child(
+                        icon_button("extensions-refresh", "general/refresh", t("extensions.refresh"), None, &theme)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload_extensions(cx))),
+                    ),
+            )
+            .child(area)
             .into_any_element()
     }
 
@@ -4627,6 +4777,12 @@ fn matched_snippet(snippet: &str, theme: &Theme) -> StyledText {
 fn clean_error(error: &str) -> String {
     error.lines().map(str::trim).filter(|line| !line.is_empty() && !line.chars().all(|c| c == '@')).map(|line| line.trim_matches('@').trim()).collect::<Vec<_>>().join("\n")
 }
+
+/// How many recent sessions the tree shows until the user picks another number.
+const DEFAULT_RECENT: usize = 5;
+
+/// The numbers of recent sessions to choose from in the settings; 0 hides the group.
+pub(crate) const RECENT_CHOICES: [usize; 5] = [0, 3, 5, 10, 20];
 
 /// The scan failures shown under the tree; the others are counted.
 const SHOWN_FAILURES: usize = 3;

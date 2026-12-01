@@ -507,6 +507,8 @@ impl Shell {
             tasks: Vec::new(),
             turns: Default::default(),
             last_call_ms: None,
+            last_request_ms: None,
+            last_usage: None,
             usage_by_model: Vec::new(),
             follower: Default::default(),
             shown_offset: 0,
@@ -614,6 +616,46 @@ impl Shell {
         cx.notify();
     }
 
+    /// A turn in `summary` as the window would send it now: its host, folder, model, options.
+    pub(super) fn spec_for(&mut self, summary: &SessionSummary, prompt: String, cx: &mut Context<Self>) -> Result<TurnSpec, String> {
+        let ssh = match summary.key.env.ssh_host() {
+            Some(host) => Some(self.ssh_env(host).ok_or_else(|| format!("{host}: {}", t("ssh.unknown")))?),
+            None => None,
+        };
+        let cwd = summary.cwd.clone().ok_or_else(|| t("live.no_folder").to_owned())?;
+        // Its branch was merged or thrown away with its folder: the session is history.
+        if self.folder_gone(&summary.key, &cwd) {
+            return Err(t("worktree.gone").to_owned());
+        }
+        let session = (!summary.key.id.is_empty()).then(|| summary.key.id.clone());
+        let ide = if ssh.is_none() { self.ide_of(&cwd) } else { None };
+        // Claude Code here gets the browser when the user has it on by default.
+        let chrome = summary.key.harness == HarnessKind::Claude && ssh.is_none() && live::claude_chrome_default();
+        // Claude Code on a host reaches Bowyer's memory through the window's tunnel.
+        let mcp_config = if summary.key.harness == HarnessKind::Claude { self.turn_mcp_config(&summary.key.env, &cwd, cx) } else { None };
+        let mcp_config = mcp_config.map(|text| match self.placed_mcp.get(&text).filter(|(_, at)| at.elapsed() < PLACED_MCP_FOR) {
+            Some((path, _)) => live::McpConfig::Placed(path.clone()),
+            None => live::McpConfig::Text(text),
+        });
+        Ok(TurnSpec {
+            harness: summary.key.harness.clone(),
+            session,
+            cwd,
+            prompt,
+            model: self.model_choice(&summary.key.harness),
+            effort: self.effort_choice(&summary.key.harness),
+            permission: self.permission,
+            ssh,
+            attachments: Vec::new(),
+            ide,
+            drop_turn: if summary.key.harness == HarnessKind::Claude { self.turn_drop(&summary.key) } else { None },
+            fork_at: None,
+            mcp_config,
+            chrome,
+            ping: false,
+        })
+    }
+
     pub(super) fn send(&mut self, cx: &mut Context<Self>) {
         let prompt = self.composer.text.trim().to_owned();
         if self.can_say() {
@@ -635,54 +677,18 @@ impl Shell {
             cx.notify();
             return;
         }
-        let ssh = match summary.key.env.ssh_host() {
-            Some(host) => match self.ssh_env(host) {
-                Some(ssh) => Some(ssh),
-                None => {
-                    self.status = Some(format!("{host}: {}", t("ssh.unknown")));
-                    cx.notify();
-                    return;
-                }
-            },
-            None => None,
-        };
-        let Some(cwd) = summary.cwd.clone() else {
-            self.status = Some(t("live.no_folder").to_owned());
-            cx.notify();
-            return;
-        };
-        // Its branch was merged or thrown away with its folder: the session is history.
-        if self.folder_gone(&summary.key, &cwd) {
-            self.status = Some(t("worktree.gone").to_owned());
-            cx.notify();
-            return;
-        }
-        let session = (!summary.key.id.is_empty()).then(|| summary.key.id.clone());
-        let ide = if ssh.is_none() { self.ide_of(&cwd) } else { None };
-        // Claude Code on a host reaches Bowyer's memory through the window's tunnel.
-        let mcp_config = if summary.key.harness == HarnessKind::Claude { self.turn_mcp_config(&summary.key.env, &cwd, cx) } else { None };
-        let mcp_config = mcp_config.map(|text| match self.placed_mcp.get(&text).filter(|(_, at)| at.elapsed() < PLACED_MCP_FOR) {
-            Some((path, _)) => live::McpConfig::Placed(path.clone()),
-            None => live::McpConfig::Text(text),
-        });
-        let mut spec = TurnSpec {
-            harness: summary.key.harness.clone(),
-            session,
-            cwd,
-            prompt,
-            model: self.model_choice(&summary.key.harness),
-            effort: self.effort_choice(&summary.key.harness),
-            permission: self.permission,
-            ssh,
-            attachments: Vec::new(),
-            ide,
-            drop_turn: if summary.key.harness == HarnessKind::Claude { self.turn_drop(&summary.key) } else { None },
-            fork_at: None,
-            mcp_config,
+        let mut spec = match self.spec_for(&summary, prompt, cx) {
+            Ok(spec) => spec,
+            Err(why) => {
+                self.status = Some(why);
+                cx.notify();
+                return;
+            }
         };
         // A branch: a new session from the conversation before the prompt it was started
         // at, which the view leaves out from now on; this session stays as it is.
         let mut base = None;
+
         if let Some((_, at, cut)) = self.branch.take().filter(|(key, ..)| *key == summary.key)
             && summary.key.harness == HarnessKind::Claude
             && spec.session.is_some()
@@ -756,7 +762,7 @@ impl Shell {
     /// config), off the window's thread; Claude takes pictures inline. A failed upload
     /// puts the files back where they were typed. `from_composer` and `base` are as for
     /// [`Self::start_turn_from`].
-    fn start_with_files(&mut self, key: SessionKey, mut spec: TurnSpec, attached: Vec<composer::Attached>, from_composer: bool, base: Option<usize>, cx: &mut Context<Self>) {
+    pub(super) fn start_with_files(&mut self, key: SessionKey, mut spec: TurnSpec, attached: Vec<composer::Attached>, from_composer: bool, base: Option<usize>, cx: &mut Context<Self>) {
         let backup = attached.clone();
         let harness = spec.harness.clone();
         let slot = draft_slot(&key, Some(&spec.cwd));
@@ -1594,6 +1600,7 @@ impl Shell {
             LiveEvent::Stderr(text) => live.stderr = text,
             LiveEvent::Retrying(retry) => live.retry = retry.map(|retry| (retry, std::time::Instant::now())),
             LiveEvent::Resting(now) => live.resting = now,
+            LiveEvent::Call(_) => {}
             LiveEvent::Background(tasks) => {
                 let known = std::mem::take(&mut live.background);
                 live.background = tasks
@@ -1626,6 +1633,10 @@ impl Shell {
                 // A turn that left a failed one out has done it: the ones after go on as usual.
                 let dropped = ok && live.spec.drop_turn.take().is_some();
                 let forget = dropped.then(|| key.clone());
+                // A compaction before the cache goes, planned from this turn; one the window
+                // ran by itself calls nobody back.
+                let plan = ok.then(|| (key.clone(), live.spec.clone(), live.turn.clone()));
+                let auto = self.keep.compacting.remove(&key);
                 let mut queued = std::mem::take(&mut live.said);
                 queued.append(&mut live.queued);
                 let follow = (ok && !queued.is_empty() && !key.id.is_empty()).then(|| live.spec.clone());
@@ -1665,10 +1676,18 @@ impl Shell {
                 if let Some(spec) = follow {
                     // The session goes on with what was sent meanwhile: nobody to call yet.
                     self.send_queued(spec, key, queued, base, cx);
+                } else if auto {
+                    if ok {
+                        let title = self.summaries.iter().find(|s| s.key == key).map_or_else(|| key.id.clone(), |s| s.display_title());
+                        self.status = Some(t("autocompact.done").replace("{title}", &title));
+                    }
                 } else {
                     // A turn of the window ended: call the user back if they went elsewhere.
                     let key = (!key.id.is_empty()).then_some(key);
                     self.call_attention(key, if ok { super::Call::Done } else { super::Call::Failed });
+                }
+                if let Some((key, spec, turn)) = plan {
+                    self.plan_auto_compact(&key, &spec, turn.as_ref(), cx);
                 }
                 if self.right_tab == super::files_view::RightTab::Changes {
                     self.refresh_changes(cx);
@@ -2211,6 +2230,8 @@ mod tests {
             drop_turn: None,
             fork_at: None,
             mcp_config: None,
+            chrome: false,
+            ping: false,
         };
         let next = queued_spec(spec.clone(), Some("claude-haiku-5-5".into()), Some(String::new()), Permission::Bypass);
         assert_eq!(next.model.as_deref(), Some("claude-haiku-5-5"));

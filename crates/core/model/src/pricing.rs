@@ -229,6 +229,53 @@ pub fn context_cost(model: &str, context: u64, warm: bool, long_cache: bool) -> 
     Some(context as f64 * per_token / 1e6)
 }
 
+/// The context after a compaction besides its summary: the system prompt, the tools and
+/// the memory files Claude Code sends with every call, about this many tokens.
+pub const AFTER_COMPACT_BASE: u64 = 20_000;
+
+/// What the next turn costs once the cache is gone, against compacting now while it holds
+/// and then sending the smaller context cold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompactBet {
+    /// The next turn's context written to the cache again, as it is.
+    pub cold_turn: f64,
+    /// The compaction now, reading the context from the cache.
+    pub compact_now: f64,
+    /// The next turn after it: the summary and the base written again.
+    pub after: f64,
+    /// A call that only reads the context from the cache, which keeps it for another life:
+    /// what the next turn pays for its context while the cache holds.
+    pub ping: f64,
+}
+
+impl CompactBet {
+    /// What compacting now saves when the user comes back after the cache is gone.
+    pub fn saving(&self) -> f64 {
+        self.cold_turn - self.compact_now - self.after
+    }
+
+    /// What the user's absence costs if nothing is done: the next turn cold, not warm.
+    pub fn let_go(&self) -> f64 {
+        self.cold_turn - self.ping
+    }
+
+    /// The same for a compaction now: it and the smaller cold turn after it, not a warm turn.
+    pub fn compact_extra(&self) -> f64 {
+        self.compact_now + self.after - self.ping
+    }
+}
+
+/// The bet of a compaction before the cache goes, for a context of `context` tokens.
+pub fn compact_bet(model: &str, context: u64, long_cache: bool) -> Option<CompactBet> {
+    let summary = (context / 20).clamp(2_000, 20_000);
+    Some(CompactBet {
+        cold_turn: context_cost(model, context, false, long_cache)?,
+        compact_now: compact_cost(model, context, true, long_cache)?,
+        after: context_cost(model, AFTER_COMPACT_BASE + summary, false, long_cache)?,
+        ping: context_cost(model, context, true, long_cache)?,
+    })
+}
+
 /// A compaction reads the whole context and writes a summary; the summary is about a
 /// twentieth of the context, between 2K and 20K tokens.
 pub fn compact_cost(model: &str, context: u64, warm: bool, long_cache: bool) -> Option<f64> {
@@ -240,6 +287,16 @@ pub fn compact_cost(model: &str, context: u64, warm: bool, long_cache: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A big context gains from a compaction before the cache goes, a small one loses.
+    #[test]
+    fn a_compaction_pays_for_a_big_context_only() {
+        let big = compact_bet("claude-opus-5-5", 400_000, false).unwrap();
+        assert!(big.saving() > 1.0, "{big:?}");
+        let small = compact_bet("claude-opus-5-5", 30_000, false).unwrap();
+        assert!(small.saving() < 0.0, "{small:?}");
+        assert!(compact_bet("gpt-unknown", 400_000, false).is_none());
+    }
 
     #[test]
     fn claude_versions_are_read_from_the_name() {
