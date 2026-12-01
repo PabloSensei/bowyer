@@ -115,6 +115,17 @@ jobs:
             echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
           fi
 
+      # cargo-packager 0.11.8 downloads AppRun with mode 0764 and copies it into the AppDir,
+      # and appimagetool now refuses an AppRun that other users cannot run. Placed beforehand
+      # with 0755, it is not downloaded again and its copy keeps the mode.
+      - name: AppRun for the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          dir="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$dir/AppRun-x86_64"
+
       - name: Package
         env:
           BOWYER_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
