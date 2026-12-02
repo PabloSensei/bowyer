@@ -677,6 +677,8 @@ pub struct Shell {
     uploading: bool,
     /// When the next repaint for a moving timer is due, so a render schedules one, not one more.
     repaint_at: std::cell::Cell<Option<std::time::Instant>>,
+    /// How the composer's text was laid out when last drawn: Up and Down go by its lines.
+    composer_layout: std::cell::RefCell<Option<TextLayout>>,
     left_width: f32,
     right_width: f32,
     /// Side panes the user hid: the conversation takes their room.
@@ -948,6 +950,7 @@ impl Shell {
             viewer: None,
             uploading: false,
             repaint_at: Default::default(),
+            composer_layout: Default::default(),
             left_width,
             right_width,
             left_hidden,
@@ -1421,6 +1424,21 @@ impl Shell {
             let key = key.clone();
             self.open_session(key, cx);
         }
+    }
+
+    /// Reads the history of `harness` in `env` again in a moment: a new session there is
+    /// written by then.
+    pub(super) fn scan_soon(&mut self, env: model::EnvId, harness: HarnessKind, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            this.update(cx, |this, cx| {
+                if let (Some(env), Some(source)) = (this.env_for(&env), history::source_for(&harness)) {
+                    this.scan_source(env, source, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Reads the history of one harness in one environment again, on a thread of its own.

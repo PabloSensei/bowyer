@@ -72,6 +72,9 @@ struct Facts {
     custom_title: Option<String>,
     ai_title: Option<String>,
     first_prompt: Option<String>,
+    /// The first command the user sent (a skill or a slash command with its arguments): the
+    /// prompt of a session that started with one and has no other.
+    first_command: Option<String>,
     cwd: Option<String>,
     branch: Option<String>,
     model: Option<String>,
@@ -132,6 +135,17 @@ impl Facts {
                 .and_then(Value::as_str)
                 .filter(|model| !model.starts_with('<'))
                 .map(str::to_owned);
+        }
+        if kind == "user"
+            && self.first_command.is_none()
+            && !from_tail
+            && value.get("isMeta").and_then(Value::as_bool) != Some(true)
+            && let Some(Value::String(text)) = value.pointer("/message/content")
+            && let Some(name) = tag(text.trim_start(), "command-name")
+        {
+            let args = tag(text.trim_start(), "command-args").unwrap_or("").trim();
+            let line = if args.is_empty() { name.trim().to_owned() } else { format!("{} {args}", name.trim()) };
+            self.first_command = Some(model::shorten(&line, 500));
         }
         if kind == "user" && self.first_prompt.is_none() && !from_tail && is_human_prompt(value) {
             let text = without_reminders(&text_of(value.pointer("/message/content").unwrap_or(&Value::Null)));
@@ -336,7 +350,7 @@ impl ClaudeSource {
         SessionSummary {
             key: SessionKey { env: env.id(), harness: HarnessKind::Claude, id: stem(&meta.path) },
             title,
-            first_prompt: facts.first_prompt,
+            first_prompt: facts.first_prompt.or(facts.first_command),
             cwd: facts.cwd,
             git_branch: facts.branch,
             model: facts.model,
@@ -1498,6 +1512,27 @@ Task 0.16: previews"), "Task 0.16: previews");
 
     /// A picture in the first prompt makes the first line longer than the head that is read:
     /// the prompt, the folder and the start are read further into the file.
+    /// A session started with a skill's command has no other prompt: the command is its
+    /// prompt, and the session shows.
+    #[test]
+    fn a_session_started_by_a_command_shows() {
+        let dir = TempDir::new("claude_scan_command");
+        let projects = dir.path().join(".claude/projects/-work-app");
+        std::fs::create_dir_all(&projects).unwrap();
+        let first = serde_json::json!({
+            "parentUuid": null, "type": "user", "uuid": "u1", "timestamp": "2026-11-01T10:00:00.000Z", "cwd": "/work/app", "sessionId": "s1",
+            "message": {"role": "user", "content": "<command-message>reviewer</command-message>\n<command-name>/reviewer</command-name>\n<command-args>123</command-args>"}
+        });
+        let body = serde_json::json!({
+            "type": "user", "uuid": "u2", "isMeta": true, "timestamp": "2026-11-01T10:00:01.000Z", "cwd": "/work/app", "sessionId": "s1",
+            "message": {"role": "user", "content": [{"type": "text", "text": "Base directory for this skill: /h/.claude/skills/reviewer\n\nReview the PR."}]}
+        });
+        std::fs::write(projects.join("s1.jsonl"), format!("{first}\n{body}\n")).unwrap();
+        let sessions = ClaudeSource.scan(&LocalEnvironment::with_home(dir.path()), &(), dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].first_prompt.as_deref(), Some("/reviewer 123"));
+    }
+
     #[test]
     fn a_picture_in_the_first_prompt_hides_nothing() {
         let dir = TempDir::new("claude_scan_picture");

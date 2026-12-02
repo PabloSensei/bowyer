@@ -22,6 +22,9 @@ pub struct TextField {
     /// The bytes of the text the input service has put in but not confirmed: the reading an
     /// IME is composing. `None` while no composition is open. See [`TextField::input_mark`].
     marked: Option<Range<usize>>,
+    /// Where Up and Down aim on screen: the caret they left and the x they keep, so a run of
+    /// them over shorter lines comes back to the same column.
+    goal: Option<(usize, Pixels)>,
 }
 
 /// The text, caret and anchor of a field at one moment.
@@ -652,6 +655,27 @@ impl TextField {
     fn clamped(&self, range: Range<usize>) -> Range<usize> {
         let start = self.boundary(range.start);
         start..self.boundary(range.end).max(start)
+    }
+
+    /// Up or Down by the lines the text is drawn in, a long line wrapped into several among
+    /// them: the caret goes to the letter above or below it. False when no drawn line is
+    /// there, or `layout` is not of this text (laid out before the last edit).
+    pub fn vertical_on_screen(&mut self, layout: &TextLayout, step: isize, shift: bool) -> bool {
+        if layout.len() != self.text.len() || layout.text() != self.text {
+            return false;
+        }
+        let Some(at) = layout.position_for_index(self.caret) else { return false };
+        let line = layout.line_height();
+        let bounds = layout.bounds();
+        let y = at.y + line * step as f32 + line / 2.;
+        if line <= px(0.) || y < bounds.top() || y >= bounds.bottom() {
+            return false;
+        }
+        let x = self.goal.filter(|(caret, _)| *caret == self.caret).map_or(at.x, |(_, x)| x);
+        let to = floor_boundary(&self.text, index_at(layout, point(x, y)));
+        self.move_to(to, shift);
+        self.goal = Some((self.caret, x));
+        true
     }
 
     fn vertical(&mut self, step: isize, shift: bool) {

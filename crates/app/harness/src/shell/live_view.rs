@@ -1569,7 +1569,15 @@ impl Shell {
         live.heard_at = std::time::Instant::now();
         match event {
             LiveEvent::Session(id) => {
+                let new = live.key.id.is_empty() || live.key.id != id;
                 live.key.id = id.clone();
+                // A new session on a host shows in the tree once its host is read again, and
+                // hosts are read seldom: read this one now, when its file has its first lines.
+                if new && !live.key.env.is_local() {
+                    let (env, harness) = (live.key.env.clone(), live.key.harness.clone());
+                    self.scan_soon(env, harness, cx);
+                }
+                let live = &mut self.runs[ix];
                 let (key, model, effort) = (live.key.clone(), live.model.clone(), live.effort.clone());
                 if let Some(open) = &mut self.open
                     && open.run == Some(run)
@@ -1669,6 +1677,10 @@ impl Shell {
                     if !key.id.is_empty() {
                         self.pending_open = Some(key.clone());
                     }
+                    // A session of a host the tree has not got yet: its host is read now.
+                    if !key.id.is_empty() && !key.env.is_local() && !self.summaries.iter().any(|s| s.key == key) {
+                        self.scan_soon(key.env.clone(), key.harness.clone(), cx);
+                    }
                 } else {
                     // Its session is read anew when it is opened.
                     self.runs.remove(ix);
@@ -1748,6 +1760,24 @@ impl Shell {
         if stroke.key == "escape" && self.live_running() && !composing {
             self.stop_live(cx);
             cx.stop_propagation();
+            return;
+        }
+        // Up and Down go by the lines the text is drawn in: a long line wraps into several,
+        // and the caret goes to the one below, not to the next line break.
+        let step = match stroke.key.as_str() {
+            "up" => Some(-1),
+            "down" => Some(1),
+            _ => None,
+        };
+        if let Some(step) = step
+            && !primary
+            && !stroke.modifiers.alt
+            && !composing
+            && let Some(layout) = self.composer_layout.borrow().clone()
+            && self.composer.vertical_on_screen(&layout, step, stroke.modifiers.shift)
+        {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         // The printable keys are left to the system's input service, which sends them as
@@ -1830,6 +1860,7 @@ impl Shell {
             .when(!self.composer.text.is_empty() || focused, |this| {
                 let (text, layout) = text_field_wrapped(&self.composer, theme.text, theme.text, super::text_selection(&theme), theme.caret, 20., focused);
                 let move_layout = layout.clone();
+                self.composer_layout.replace(Some(layout.clone()));
                 // What lets Japanese, Chinese and Korean be typed here: the window learns
                 // which field the system's input service writes into, and where its list of
                 // candidates goes. It has to be handed over while painting, so this is a
