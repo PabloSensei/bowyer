@@ -132,6 +132,7 @@ impl Shell {
 
     pub(super) fn open_diff(&mut self, path: String, side: Side, cx: &mut Context<Self>) {
         self.preview = None;
+        self.commit_view = None;
         self.mission = None;
         self.diff_view = Some(DiffView { path, side, diff: None, confirm: None, busy: false });
         self.turn_view = None;
@@ -249,9 +250,13 @@ impl Shell {
                     Err(error) => format!("{command}: {}", model::shorten(error.to_string().trim(), 300)),
                 });
                 if matches!(op, SyncOp::Pull | SyncOp::Switch(_)) {
-                    // The files changed under the open diff and file tree.
+                    // The files changed under the open preview, diff and file tree: the
+                    // preview reads its file again from the new checkout.
                     this.diff_view = None;
                     this.commit_view = None;
+                    if let Some(path) = this.preview.as_ref().map(|preview| preview.path.clone()) {
+                        this.open_preview(path, cx);
+                    }
                 }
                 this.refresh_changes(cx);
             })
@@ -646,7 +651,13 @@ impl Shell {
 
     pub(super) fn render_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
-        if self.changes.key != self.changes_key() && self.changes_key().is_some() {
+        let key = self.changes_key();
+        if key.is_none() {
+            // A session without a folder keeps nothing of another session's repository.
+            if self.changes.key.is_some() {
+                self.changes = ChangesState::default();
+            }
+        } else if self.changes.key != key {
             self.refresh_changes(cx);
         }
         let header = div()
@@ -663,6 +674,9 @@ impl Shell {
                 |this, _: &ClickEvent, _, cx| this.refresh_changes(cx),
             )));
         let body: AnyElement = match &self.changes.status {
+            None if key.is_none() => {
+                div().px(px(14.)).text_size(px(12.)).text_color(theme.text_muted).child(t("live.no_folder")).into_any_element()
+            }
             None => div().into_any_element(),
             Some(Err(error)) => {
                 let text = if error.contains("not a git repository") { t("changes.no_repo").to_owned() } else { error.clone() };

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ui_kit::prelude::*;
 use ui_kit::*;
 
-use super::Shell;
+use super::{Shell, session_title};
 use super::update_view::PendingUpdate;
 use crate::i18n::t;
 
@@ -62,7 +62,7 @@ impl Shell {
             .iter()
             .filter(|run| run_at_work(run.finished, run.resting, !run.background.is_empty()))
             .map(|run| {
-                let title = self.summary(&run.key).map_or_else(|| t("new_session").to_owned(), |summary| summary.title.clone());
+                let title = self.summary(&run.key).map_or_else(|| t("new_session").to_owned(), session_title);
                 match run.background.first().filter(|_| run.resting) {
                     Some((task, _)) => format!("{title} · {}", task.description),
                     None => title,

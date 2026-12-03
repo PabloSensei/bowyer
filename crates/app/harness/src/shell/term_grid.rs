@@ -906,12 +906,14 @@ pub fn key_events(stroke: &Keystroke) -> Vec<KeyEvent> {
     }
 }
 
-/// Ctrl+V and Shift+Insert paste, as in the terminal of the IDE we follow.
+/// Ctrl+V and Shift+Insert paste, as in the terminal of the IDE we follow; on macOS
+/// Command+V pastes, and Control+V reaches the shell as a quoted insert.
 pub fn is_paste(stroke: &Keystroke) -> bool {
     let modifiers = stroke.modifiers;
-    let ctrl_v = modifiers.control && !modifiers.alt && stroke.key == "v";
+    let paste_modifier = if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control };
+    let paste_key = paste_modifier && !modifiers.alt && stroke.key == "v";
     let shift_insert = modifiers.shift && !modifiers.control && stroke.key == "insert";
-    ctrl_v || shift_insert
+    paste_key || shift_insert
 }
 
 /// Sends a key press to `session`. Returns false when the press is not for the terminal.
@@ -923,7 +925,7 @@ pub fn send_key(session: &TerminalSession, stroke: &Keystroke, cx: &mut App) -> 
         return true;
     }
     // On macOS Command pastes; Control+V reaches the shell there.
-    if is_paste(stroke) && !cfg!(target_os = "macos") {
+    if is_paste(stroke) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let _ = session.paste(&text);
         }
@@ -999,9 +1001,17 @@ mod tests {
 
     #[test]
     fn ctrl_v_pastes_instead_of_typing() {
-        assert!(is_paste(&stroke("ctrl-v")));
         assert!(is_paste(&stroke("shift-insert")));
         assert!(!is_paste(&stroke("v")));
+    }
+
+    /// On macOS Command is the paste key, and Control+V is the shell's quoted insert.
+    #[test]
+    fn the_paste_key_follows_the_platform() {
+        let mut command_v = stroke("v");
+        command_v.modifiers.platform = true;
+        assert_eq!(is_paste(&stroke("ctrl-v")), !cfg!(target_os = "macos"), "Control+V reaches the shell on macOS");
+        assert_eq!(is_paste(&command_v), cfg!(target_os = "macos"), "Command+V pastes on macOS");
     }
 
     #[test]

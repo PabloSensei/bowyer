@@ -49,7 +49,7 @@ impl Shell {
     pub(super) fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = *cx.global::<Theme>();
         let session = self.open.as_ref().map(|open| {
-            self.placements.get(&open.summary.key).and_then(|p| p.title.clone()).unwrap_or_else(|| open.summary.display_title())
+            self.placements.get(&open.summary.key).and_then(|p| p.title.clone()).unwrap_or_else(|| session_title(&open.summary))
         });
         // The whole bar but the buttons moves the window, the title too: a long session
         // title leaves no empty space.

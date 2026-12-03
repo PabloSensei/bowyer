@@ -222,6 +222,23 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// How much older than the turn's start its prompt may look in the history: some harnesses
+/// keep whole seconds, and a host's clock may be a little behind the window's.
+const PROMPT_CLOCK_SLACK_MS: i64 = 5_000;
+
+/// Where a live turn began in the history read while it runs: the last prompt of the
+/// history that is its own, not older than the turn's start. `None` when the history does
+/// not show it yet.
+fn live_turn_start(items: &[Item], started_ms: i64, prompt: &str) -> Option<usize> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return None;
+    }
+    items.iter().rposition(|item| {
+        item.role == Role::User && item.timestamp_ms >= started_ms - PROMPT_CLOCK_SLACK_MS && item.text.trim() == prompt
+    })
+}
+
 /// "now", "5m", "3h", "2d", "6w", "4mo".
 fn ago(ms: i64) -> String {
     let minutes = (now_ms() - ms).max(0) / 60_000;
@@ -249,6 +266,32 @@ fn clock(ms: i64) -> Option<(String, String)> {
 fn clock_text(at: chrono::NaiveDateTime, today: chrono::NaiveDate) -> (String, String) {
     let short = if at.date() == today { at.format("%H:%M") } else { at.format("%Y-%m-%d %H:%M") };
     (short.to_string(), at.format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+/// The window's name for a session begun with a picture and no text: "Picture" and when it
+/// began. `None` for every other session, which its title or first prompt names.
+fn picture_title(summary: &model::SessionSummary) -> Option<String> {
+    if !summary.first_attachment || !summary.title.trim().is_empty() || summary.first_prompt.is_some() {
+        return None;
+    }
+    use chrono::TimeZone as _;
+    let at = (summary.created_ms > 0).then(|| chrono::Local.timestamp_millis_opt(summary.created_ms).single()).flatten();
+    Some(match at {
+        Some(at) => format!("{} · {}", t("tree.picture"), at.format("%Y-%m-%d %H:%M")),
+        None => t("tree.picture").to_owned(),
+    })
+}
+
+/// Whether `name` is only the window's fallback name of the session: renaming to it keeps
+/// the session without a name of its own.
+fn is_picture_fallback(summary: Option<&model::SessionSummary>, name: &str) -> bool {
+    summary.and_then(picture_title).is_some_and(|fallback| fallback == name)
+}
+
+/// The name of a session in the window: its own, its first prompt, or the fallback for a
+/// picture alone. Only for the window: the summary keeps no such title.
+fn session_title(summary: &model::SessionSummary) -> String {
+    picture_title(summary).unwrap_or_else(|| summary.display_title())
 }
 
 fn tokens_text(tokens: u64) -> String {
@@ -325,6 +368,19 @@ fn row_status(turn: Option<model::TurnState>, updated_ms: i64, now: i64) -> Opti
         model::TurnState::ToolPending if age < 20_000 => Some(RowStatus::Working),
         model::TurnState::ToolPending if age < 2 * 3_600_000 => Some(RowStatus::Waiting),
         model::TurnState::Idle if age < 20 * 60_000 => Some(RowStatus::YourTurn),
+        _ => None,
+    }
+}
+
+/// The key of the window's word for a group the library names itself: the pinned and the
+/// recent sessions, this computer, and a project without a folder.
+fn group_label_key(node: &TreeNode) -> Option<&'static str> {
+    match &node.kind {
+        TreeNodeKind::Group(id) if id == library::PINNED_GROUP => Some("group.pinned"),
+        TreeNodeKind::Group(id) if id == library::RECENT_GROUP => Some("group.recent"),
+        TreeNodeKind::Group(id) if id == model::EnvId::LOCAL => Some("group.local"),
+        // A project has its folder as detail: one named "No folder" keeps its name.
+        TreeNodeKind::Group(_) if node.label == library::NO_FOLDER && node.detail.is_none() => Some("spend.no_folder"),
         _ => None,
     }
 }
@@ -428,6 +484,9 @@ struct LiveRun {
     items: Arc<Vec<Item>>,
     turn: Option<Transcript>,
     started: std::time::Instant,
+    /// The wall-clock time the turn began: its prompt in a history read meanwhile is not
+    /// older than this.
+    started_ms: i64,
     /// Questions of the harness before it acts, waiting for the user's answer.
     asks: Vec<live::PermissionAsk>,
     /// Commands being stopped one by one, by tool call.
@@ -441,6 +500,8 @@ struct LiveRun {
     typing: Option<(String, usize)>,
     answer_focus: FocusHandle,
     finished: bool,
+    /// The user pressed Stop: the turn ends quietly, whatever its process says.
+    stopped: bool,
     /// The harness answered and runs on only for what it left in the background (a command,
     /// an agent, a wakeup): the user's move, though its process lives.
     resting: bool,
@@ -459,6 +520,34 @@ struct LiveRun {
     /// When the harness last said anything: a turn that runs and says nothing for long
     /// shows that it is quiet.
     heard_at: std::time::Instant,
+    /// How often the history was read after the turn ended without its answer yet.
+    history_waits: u8,
+}
+
+/// How often a finished turn's history is read again while the harness has not written the
+/// answer yet, a second apart, before the history is shown as it is.
+const HISTORY_WAITS: u8 = 5;
+
+/// The beginning of the last text the model wrote in a transcript, to find it again in the
+/// history: what the window showed live and the harness keeps may differ in their spaces.
+fn answer_mark(transcript: &Transcript) -> Option<String> {
+    let entry = transcript.entries.iter().rev().find(|entry| entry.role == model::Role::Assistant)?;
+    let text = entry.blocks.iter().rev().find_map(|block| match block {
+        model::Block::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+        _ => None,
+    })?;
+    let words: Vec<&str> = text.split_whitespace().take(12).collect();
+    Some(words.join(" "))
+}
+
+/// Whether the last answers of a history hold the text marked by [`answer_mark`].
+fn holds_answer(transcript: &Transcript, mark: &str) -> bool {
+    transcript.entries.iter().rev().filter(|entry| entry.role == model::Role::Assistant).take(4).any(|entry| {
+        entry.blocks.iter().any(|block| match block {
+            model::Block::Text { text } => text.split_whitespace().collect::<Vec<_>>().join(" ").contains(mark),
+            _ => false,
+        })
+    })
 }
 
 /// How long a running turn may say nothing before the window says it is quiet.
@@ -580,6 +669,17 @@ const KEPT_READERS: usize = 4;
 const KEPT_READER_BYTES: u64 = 1_200_000_000;
 
 type Reader = Arc<Mutex<Option<history::ClaudeFollower>>>;
+
+/// A skill switch that has to change the project's shared `.claude/settings.json`, waiting
+/// for the user's answer first.
+struct SkillAsk {
+    extension: Extension,
+    /// The state the switch is going to: on is true.
+    enabled: bool,
+    /// Claude Code's config folder on this computer.
+    claude: String,
+    cwd: Option<String>,
+}
 
 pub struct Shell {
     library: Arc<Mutex<Library>>,
@@ -820,6 +920,9 @@ pub struct Shell {
     /// The session place `extensions` is (or is being read) for: its environment, harness
     /// and folder. Another session open reads them again.
     extensions_of: Option<(model::EnvId, HarnessKind, Option<String>)>,
+    /// A switch of a skill waiting for the user's answer about the project's shared
+    /// Claude Code settings.
+    skill_ask: Option<SkillAsk>,
     status: Option<String>,
     /// The memory's config of a turn on a host, by its text, already put there: where and
     /// when. The next turns name the file instead of a round trip before they start.
@@ -1030,6 +1133,7 @@ impl Shell {
             theme_editor: None,
             extensions: None,
             extensions_of: None,
+            skill_ask: None,
             status: None,
             placed_mcp: HashMap::new(),
             background_open: false,
@@ -1217,7 +1321,7 @@ impl Shell {
                 .iter()
                 .filter_map(|hit| {
                     let summary = self.summaries.iter().find(|s| s.key == hit.key)?;
-                    let title = self.placements.get(&hit.key).and_then(|p| p.title.clone()).unwrap_or_else(|| summary.display_title());
+                    let title = self.placements.get(&hit.key).and_then(|p| p.title.clone()).unwrap_or_else(|| session_title(summary));
                     Some(Row {
                         depth: 0,
                         kind: TreeNodeKind::Session(hit.key.clone()),
@@ -1238,10 +1342,12 @@ impl Shell {
                 .collect();
             return;
         }
-        let mut tree =
-            build_tree(&library::link_started(&self.summaries, &self.started), &self.folders, &self.placements, self.sort, self.grouping, &self.collapsed, &self.show_all);
+        // The same sessions the tree hangs under their parents: a session started by another
+        // is not among the recent ones either.
+        let linked = library::link_started(&self.summaries, &self.started);
+        let mut tree = build_tree(&linked, &self.folders, &self.placements, self.sort, self.grouping, &self.collapsed, &self.show_all);
         // The sessions at work last, under the pinned ones.
-        if let Some(recent) = library::recent_group(&self.summaries, &self.placements, self.recent_count, &self.collapsed) {
+        if let Some(recent) = library::recent_group(&linked, &self.placements, self.recent_count, &self.collapsed) {
             let at = usize::from(tree.first().is_some_and(|node| node.kind == TreeNodeKind::Group(library::PINNED_GROUP.to_owned())));
             tree.insert(at, recent);
         }
@@ -1260,12 +1366,15 @@ impl Shell {
                 depth,
                 kind: node.kind.clone(),
                 label: match &node.kind {
-                    TreeNodeKind::Group(id) if id == library::PINNED_GROUP => t("group.pinned").into(),
-                    TreeNodeKind::Group(id) if id == library::RECENT_GROUP => t("group.recent").into(),
-                    // The group of the local environment, alone or around its harnesses.
-                    TreeNodeKind::Group(id) if id == model::EnvId::LOCAL => t("group.local").into(),
                     TreeNodeKind::More(_, hidden) => t("tree.show_more").replace("{n}", &hidden.to_string()).into(),
-                    _ => node.label.clone().into(),
+                    TreeNodeKind::Session(key) if self.placements.get(key).and_then(|p| p.title.as_ref()).is_none() => self
+                        .summaries
+                        .iter()
+                        .find(|summary| &summary.key == key)
+                        .and_then(picture_title)
+                        .unwrap_or_else(|| node.label.clone())
+                        .into(),
+                    _ => group_label_key(node).map(|key| t(key).to_owned()).unwrap_or_else(|| node.label.clone()).into(),
                 },
                 detail: node.detail.clone().map(Into::into),
                 collapsed: node.collapsed,
@@ -1543,7 +1652,7 @@ impl Shell {
         let title = key
             .and_then(|key| {
                 let summary = self.summaries.iter().find(|s| s.key == key).or(self.open.as_ref().map(|open| &open.summary).filter(|s| s.key == key))?;
-                Some(self.placements.get(&key).and_then(|p| p.title.clone()).unwrap_or_else(|| summary.display_title()))
+                Some(self.placements.get(&key).and_then(|p| p.title.clone()).unwrap_or_else(|| session_title(summary)))
             })
             .unwrap_or_else(|| APP_NAME.to_owned());
         crate::notify::show(&model::shorten(&title, 120), call.text());
@@ -1774,7 +1883,7 @@ impl Shell {
             .iter()
             .take(rerank::TOP)
             .map(|hit| {
-                let title = self.summaries.iter().find(|s| s.key == hit.key).map(|s| s.display_title()).unwrap_or_else(|| hit.title.clone());
+                let title = self.summaries.iter().find(|s| s.key == hit.key).map(session_title).unwrap_or_else(|| hit.title.clone());
                 (title, hit.bracketed())
             })
             .collect();
@@ -2110,6 +2219,15 @@ impl Shell {
         // holds it is read: without it the rows of the turn were empty for as long as the
         // reading took (a second over SSH), and the conversation looked wiped.
         let reloading = self.open.as_ref().is_some_and(|open| open.summary.key == key);
+        // Another session's file, diff or commit is not this one's to show. A session opened
+        // because its turn of the window ended (a new one, a branch) keeps what the user
+        // opened while it ran.
+        let turn_ended = self.runs.iter().any(|run| run.finished && run.key == key);
+        if !reloading && !turn_ended {
+            self.preview = None;
+            self.diff_view = None;
+            self.commit_view = None;
+        }
         self.runs.retain(|run| !run.finished || (reloading && run.key == key));
         let (Some(summary), Some(env)) = (self.summary(&key).cloned(), self.env_for(&key.env)) else {
             cx.notify();
@@ -2187,6 +2305,30 @@ impl Shell {
                 match result {
                     Ok((summary, mut loaded)) => {
                         log::info!("session {} shown in {} ms", summary.key.id, asked_at.elapsed().as_millis());
+                        // A harness may write the answer a moment after its turn ends (OpenCode
+                        // and Antigravity were seen to): the finished turn stays on screen, and
+                        // the history is read again, rather than the answer vanishing.
+                        if let Some(run) = this.runs.iter_mut().find(|run| run.finished && run.key == summary.key)
+                            && run.history_waits < HISTORY_WAITS
+                            && let Some(mark) = run.turn.as_ref().and_then(answer_mark)
+                            && !holds_answer(&loaded.transcript, &mark)
+                        {
+                            run.history_waits += 1;
+                            let key = summary.key.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                                this.update(cx, |this, cx| {
+                                    if this.selected.as_ref() == Some(&key) && this.runs.iter().any(|run| run.finished && run.key == key) {
+                                        this.selected = None;
+                                        this.open_session(key, cx);
+                                    }
+                                })
+                                .ok();
+                            })
+                            .detach();
+                            cx.notify();
+                            return;
+                        }
                         this.load_retry = None;
                         this.ide = None;
                         // The history now holds the finished turn kept on screen meanwhile.
@@ -2196,7 +2338,14 @@ impl Shell {
                         let running = this.runs.iter().find(|run| !run.key.id.is_empty() && run.key == summary.key);
                         let live_items = running.map_or(0, |run| run.items.len());
                         if let Some(run) = running {
-                            loaded.items.truncate(run.base_items);
+                            // A turn begun in a session the user had left has no known base:
+                            // its prompt is found in the history, which may already hold it.
+                            let base = if run.base_items == usize::MAX {
+                                live_turn_start(&loaded.items, run.started_ms, &run.spec.prompt).unwrap_or(usize::MAX)
+                            } else {
+                                run.base_items
+                            };
+                            loaded.items.truncate(base);
                         }
                         this.switch_composer(Some(&summary), cx);
                         let list = conversation_list(loaded.items.len() + live_items);
@@ -2437,13 +2586,17 @@ impl Shell {
     fn commit_rename(&mut self, cx: &mut Context<Self>) {
         if let Some((target, field)) = self.renaming.take() {
             let name = field.text.trim().to_owned();
+            let fallback = match &target {
+                RenameTarget::Session(key) => is_picture_fallback(self.summaries.iter().find(|s| &s.key == key), &name),
+                RenameTarget::Folder(_) => false,
+            };
             {
                 let library = self.lib();
                 match target {
                     RenameTarget::Folder(id) if !name.is_empty() => {
                         let _ = library.rename_folder(id, &name);
                     }
-                    RenameTarget::Session(key) => {
+                    RenameTarget::Session(key) if !fallback => {
                         let _ = library.rename_session(&key, Some(&name));
                     }
                     _ => {}
@@ -2759,24 +2912,64 @@ impl Shell {
         .detach();
     }
 
+    /// The setting for changing the project's shared Claude Code settings.
+    fn shared_settings(&self) -> extensions::SharedSettings {
+        extensions::SharedSettings::from_setting(self.lib().setting("claude.shared_settings").as_deref())
+    }
+
+    /// Says what a switch did, and reads the list again.
+    fn report_extension_switch(&mut self, extension: &Extension, enabled: bool, blocked: bool, cx: &mut Context<Self>) {
+        self.status = Some(if blocked {
+            // Only turning on can be left to the shared file: turning off never needs it.
+            t("ext.shared_off").replace("{name}", &extension.name)
+        } else {
+            format!("{} → {}", extension.name, t(if enabled { "ext.on" } else { "ext.off" }))
+        });
+        self.load_extensions(cx);
+    }
+
     fn toggle_extension(&mut self, extension: &Extension, cx: &mut Context<Self>) {
         if !extension.toggleable {
             return;
         }
-        let home = LocalEnvironment::new().home().unwrap_or_default();
-        let result = match extension.kind {
-            ExtensionKind::Plugin => extensions::set_claude_plugin(&home, &extension.name, !extension.enabled),
+        let enabled = !extension.enabled;
+        let env = LocalEnvironment::new();
+        let claude = history::claude_config_dir(&env, &env.home().unwrap_or_default());
+        match extension.kind {
+            ExtensionKind::Plugin => match extensions::set_claude_plugin(&claude, &extension.name, enabled) {
+                Ok(()) => self.report_extension_switch(extension, enabled, false, cx),
+                Err(error) => self.status = Some(format!("{}: {error}", t("error"))),
+            },
             ExtensionKind::Skill => {
                 let cwd = self.extensions_of.as_ref().and_then(|(_, _, cwd)| cwd.clone());
-                extensions::set_claude_skill(&home, cwd.as_deref(), extension.scope, &extension.name, !extension.enabled)
+                let layers = extensions::claude_skill_layers(&claude, cwd.as_deref(), &extension.name);
+                let plan = extensions::skill_plan(&layers, extension.scope, enabled, self.shared_settings());
+                if plan.ask.is_some() {
+                    self.skill_ask = Some(SkillAsk { extension: extension.clone(), enabled, claude, cwd });
+                } else {
+                    match extensions::apply_claude_skill(&claude, cwd.as_deref(), &extension.name, &plan.changes) {
+                        Ok(()) => self.report_extension_switch(extension, enabled, plan.blocked, cx),
+                        Err(error) => self.status = Some(format!("{}: {error}", t("error"))),
+                    }
+                }
             }
             ExtensionKind::Mcp => return,
-        };
-        match result {
-            Ok(()) => {
-                self.status = Some(format!("{} → {}", extension.name, if extension.enabled { "off" } else { "on" }));
-                self.load_extensions(cx);
-            }
+        }
+        cx.notify();
+    }
+
+    /// Answers the question about the project's shared settings: `change` changes the file,
+    /// `always` also stops asking from now on.
+    fn answer_skill_ask(&mut self, change: bool, always: bool, cx: &mut Context<Self>) {
+        let Some(ask) = self.skill_ask.take() else { return };
+        if always {
+            let _ = self.lib().set_setting("claude.shared_settings", extensions::SharedSettings::Always.id());
+        }
+        let policy = if change { extensions::SharedSettings::Always } else { extensions::SharedSettings::Never };
+        let layers = extensions::claude_skill_layers(&ask.claude, ask.cwd.as_deref(), &ask.extension.name);
+        let plan = extensions::skill_plan(&layers, ask.extension.scope, ask.enabled, policy);
+        match extensions::apply_claude_skill(&ask.claude, ask.cwd.as_deref(), &ask.extension.name, &plan.changes) {
+            Ok(()) => self.report_extension_switch(&ask.extension, ask.enabled, plan.blocked, cx),
             Err(error) => self.status = Some(format!("{}: {error}", t("error"))),
         }
         cx.notify();
@@ -3681,7 +3874,7 @@ impl Shell {
             );
         };
         let summary = &open.summary;
-        let title = self.placements.get(&summary.key).and_then(|p| p.title.clone()).unwrap_or_else(|| summary.display_title());
+        let title = self.placements.get(&summary.key).and_then(|p| p.title.clone()).unwrap_or_else(|| session_title(summary));
         let header = div()
             .flex()
             .items_center()
@@ -3797,10 +3990,9 @@ impl Shell {
                         .min_w_0()
                         .flex_1()
                         .child(div().truncate().child(extension.name.clone()))
-                        .child(div().text_size(px(11.)).text_color(theme.text_muted).truncate().child(if extension.detail.is_empty() {
-                            extension.scope.to_owned()
-                        } else {
-                            format!("{} · {}", extension.scope, extension.detail)
+                        .child(div().text_size(px(11.)).text_color(theme.text_muted).truncate().child({
+                            let scope = extensions::scope_key(extension.scope).map_or(extension.scope, t);
+                            if extension.detail.is_empty() { scope.to_owned() } else { format!("{scope} · {}", extension.detail) }
                         })),
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_extension(&item, cx)))
@@ -3905,6 +4097,76 @@ impl Shell {
             )
             .child(area)
             .into_any_element()
+    }
+
+    /// The question about changing the project's shared Claude Code settings for a skill.
+    fn render_skill_ask(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ask = self.skill_ask.as_ref()?;
+        let theme = *cx.global::<Theme>();
+        let path = ask
+            .cwd
+            .as_deref()
+            .map(|cwd| std::path::Path::new(cwd).join(".claude").join("settings.json").to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let text = t("skill_ask.text").replace("{name}", &ask.extension.name).replace("{path}", &path);
+        let button = |id: &'static str, label: &str, primary: bool| {
+            div()
+                .id(id)
+                .h(px(30.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .text_size(px(13.))
+                .when(primary, |this| this.bg(theme.accent).text_color(theme.over_accent).hover(|style| style.opacity(0.9)))
+                .when(!primary, |this| this.border_1().border_color(theme.border).hover(|style| style.bg(theme.hover)))
+                .child(label.to_owned())
+        };
+        Some(
+            div()
+                .id("skill-ask-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0., 0., 0., 0.45))
+                .occlude()
+                .child(
+                    island(&theme)
+                        .id("skill-ask")
+                        .w(px(460.))
+                        .p(px(20.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .bg(theme.editor_bg)
+                        .shadow(popup_shadow(&theme))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(t("skill_ask.title")))
+                        .child(div().text_size(px(12.5)).text_color(theme.text_secondary).child(text))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    button("skill-ask-later", t("skill_ask.later"), false)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.answer_skill_ask(false, false, cx))),
+                                )
+                                .child(
+                                    button("skill-ask-always", t("settings.shared_skill_always"), false)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.answer_skill_ask(true, true, cx))),
+                                )
+                                .child(
+                                    button("skill-ask-change", t("skill_ask.change"), true)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.answer_skill_ask(true, false, cx))),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_item(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -4373,7 +4635,8 @@ impl Shell {
                             .flex()
                             .gap(px(6.))
                             .children(exact_button)
-                            .child(div()
+                            // A new session has no history yet: there is nothing to compact.
+                            .children((!summary.key.id.is_empty()).then(|| div()
                             .id("compact")
                             .h(px(26.))
                             .px(px(10.))
@@ -4386,7 +4649,7 @@ impl Shell {
                             .hover(|style| style.bg(theme.hover))
                             .tooltip(|_, cx| tooltip(t("compact.hint"), None, cx))
                             .child(t("compact"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.compact(cx)))),
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.compact(cx))))),
                     ),
             )
             .child(bar)
@@ -5050,7 +5313,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let title = format!("{} · {}", summary.key.harness.label(), summary.display_title());
+        let title = format!("{} · {}", summary.key.harness.label(), session_title(&summary));
         if self.show_in_terminal(launch::resume_line(&*env, &summary), title, window, cx) {
             if let Some(view) = self.terminals.last() {
                 view.update(cx, |view, _| view.harness = true);
@@ -5321,6 +5584,7 @@ impl Render for Shell {
         let settings = self.settings.map(|page| self.render_settings(page, window, cx));
         let new_session = self.render_new_session(window, cx);
         let ssh_dialog = self.render_ssh_dialog(window, cx);
+        let skill_ask = self.render_skill_ask(cx);
         let quit_ask = self.render_quit_ask(cx);
         div()
             .id("shell")
@@ -5366,6 +5630,7 @@ impl Render for Shell {
             .children(path_menu)
             .children(new_session)
             .children(ssh_dialog)
+            .children(skill_ask)
             .children(quit_ask)
     }
 }
@@ -5509,6 +5774,119 @@ mod tail_tests {
 
 #[cfg(test)]
 mod pinned_tests {
+    /// A turn begun in a session the user had left is found in a history read mid-turn: the
+    /// live items start after its own prompt, so the prompt and answer are not shown twice.
+    #[test]
+    fn a_live_turn_begun_in_a_closed_session_starts_after_its_own_prompt() {
+        use model::{Block, Entry, Role, Transcript};
+        let entry = |role: Role, text: &str, ms: i64| Entry {
+            id: String::new(),
+            role,
+            timestamp_ms: ms,
+            blocks: vec![Block::Text { text: text.into() }],
+            model: None,
+            usage: None,
+            compact_summary: false,
+        };
+        let history = Transcript {
+            entries: vec![
+                entry(Role::User, "the turn", 1_000),
+                entry(Role::Assistant, "an answer", 2_000),
+                entry(Role::User, "the turn", 3_000),
+                entry(Role::Assistant, "its answer", 4_000),
+                entry(Role::User, "the turn", 5_000),
+                entry(Role::Assistant, "its answer again", 6_000),
+            ],
+            ..Transcript::default()
+        };
+        let items = super::display::items(&history);
+        assert_eq!(super::live_turn_start(&items, 2_500, "the turn"), Some(4), "the last prompt of the turn, not an older one");
+        assert_eq!(super::live_turn_start(&items, 7_000, "the turn"), Some(4), "a clock a little behind, or whole seconds");
+        assert_eq!(super::live_turn_start(&items, 10_500, "the turn"), None, "a prompt older than the turn is not its own");
+        assert_eq!(super::live_turn_start(&items, 2_500, "another prompt"), None);
+    }
+
+    /// A group the library names itself takes its word from the translations of the window,
+    /// also a project without a folder; a project's own name stays as it is.
+    #[test]
+    fn a_group_named_by_the_window_takes_its_word_from_the_translations() {
+        let node = |kind: library::TreeNodeKind, label: &str| library::TreeNode {
+            kind,
+            label: label.into(),
+            detail: None,
+            collapsed: false,
+            pinned: false,
+            updated_ms: 0,
+            children: Vec::new(),
+            start: None,
+            harness: None,
+        };
+        let group = |id: &str, label: &str| node(library::TreeNodeKind::Group(id.into()), label);
+        assert_eq!(super::group_label_key(&group(library::PINNED_GROUP, "Pinned")), Some("group.pinned"));
+        assert_eq!(super::group_label_key(&group(library::RECENT_GROUP, "Recent")), Some("group.recent"));
+        assert_eq!(super::group_label_key(&group(model::EnvId::LOCAL, "local")), Some("group.local"));
+        assert_eq!(super::group_label_key(&group("local|", library::NO_FOLDER)), Some("spend.no_folder"));
+        assert_eq!(super::group_label_key(&group("local|/w/app", "app")), None);
+        let mut named = group("local|/w/no folder", library::NO_FOLDER);
+        named.detail = Some("/w/No folder".into());
+        assert_eq!(super::group_label_key(&named), None, "a project folder of that name keeps it");
+    }
+
+    /// A session begun with a picture alone is named by a translated label and its day; one
+    /// with a prompt keeps its prompt, and the fallback never becomes the summary's title.
+    #[test]
+    fn a_picture_alone_names_a_session_in_the_window() {
+        let summary = |first_prompt: Option<&str>, first_attachment: bool| model::SessionSummary {
+            key: model::SessionKey { env: model::EnvId::local(), harness: model::HarnessKind::Claude, id: "s1".into() },
+            title: String::new(),
+            first_prompt: first_prompt.map(str::to_owned),
+            first_attachment,
+            cwd: None,
+            git_branch: None,
+            model: None,
+            // 2025-06-01: never today, so the date shows with the hour.
+            created_ms: 1_748_772_000_000,
+            updated_ms: 0,
+            parent: None,
+            source: model::SourceStamp::default(),
+            turn: None,
+        };
+        let title = super::session_title(&summary(None, true));
+        assert!(title.starts_with(&format!("{} · ", crate::i18n::t("tree.picture"))), "{title}");
+        assert!(title.contains("2025-06-01"), "{title}");
+        assert_eq!(super::session_title(&summary(Some("Fix the build"), true)), "Fix the build");
+        assert_eq!(super::session_title(&summary(None, false)), "s1");
+        assert!(super::is_picture_fallback(Some(&summary(None, true)), &title), "an unchanged rename stores no title");
+        assert!(!super::is_picture_fallback(Some(&summary(None, true)), "Screenshot of the bug"));
+    }
+
+    /// The answer a turn showed live is found in the history with other spaces, and a
+    /// history without it yet is told apart.
+    #[test]
+    fn a_live_answer_is_found_in_the_history_that_holds_it() {
+        use model::{Block, Entry, Role, Transcript};
+        let answer = |text: &str| Entry {
+            id: "a".into(),
+            role: Role::Assistant,
+            timestamp_ms: 0,
+            blocks: vec![Block::Thinking { text: "hm".into() }, Block::Text { text: text.into() }],
+            model: None,
+            usage: None,
+            compact_summary: false,
+        };
+        let live = Transcript { entries: vec![answer("Checked  the browser tools:
+
+Chrome is there.")], ..Transcript::default() };
+        let mark = super::answer_mark(&live).unwrap();
+        let written = Transcript { entries: vec![answer("Checked the browser tools:
+Chrome is there.")], ..Transcript::default() };
+        assert!(super::holds_answer(&written, &mark));
+        let empty = Transcript { entries: vec![Entry { blocks: Vec::new(), ..answer("") }], ..Transcript::default() };
+        assert!(!super::holds_answer(&empty, &mark), "an answer not written yet");
+        let tools_only = Transcript { entries: vec![Entry { blocks: Vec::new(), ..answer("") }], ..Transcript::default() };
+        assert_eq!(super::answer_mark(&tools_only), None, "a turn without text waits for nothing");
+    }
+
     /// A host whose key changed takes one short line under the tree, not ssh's whole banner,
     /// and any other failure its last line.
     #[test]

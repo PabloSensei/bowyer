@@ -58,6 +58,12 @@ pub trait Environment: Send + Sync {
     /// The home folder of the user the harnesses run as.
     fn home(&self) -> io::Result<String>;
 
+    /// A variable of the environment the harnesses run in, when it is known here: this
+    /// computer's own. A host's variables are not known, so a host has none.
+    fn var(&self, _name: &str) -> Option<String> {
+        None
+    }
+
     /// Joins paths with the separator of the environment.
     fn join(&self, base: &str, child: &str) -> String {
         let sep = if self.is_windows() { '\\' } else { '/' };

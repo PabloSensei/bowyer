@@ -41,11 +41,16 @@ pub(super) fn relative_path(path: &str, cwd: &str) -> String {
     let normalized = path.replace('\\', "/");
     let base = cwd.replace('\\', "/");
     let base = base.trim_end_matches('/');
-    if !base.is_empty() && normalized.to_lowercase().starts_with(&format!("{}/", base.to_lowercase())) {
-        normalized[base.len() + 1..].to_owned()
-    } else {
-        normalized
-    }
+    let cut = base.len();
+    // Only the comparison ignores case; the cut is the one of the original spelling. A case
+    // mapping may change the byte length (`ẞ` and `ß`), so a cut taken from the other
+    // spelling could fall inside a character of the path.
+    let inside = !base.is_empty()
+        && normalized.len() > cut
+        && normalized.is_char_boundary(cut)
+        && normalized.as_bytes()[cut] == b'/'
+        && if cfg!(windows) { normalized[..cut].to_lowercase() == base.to_lowercase() } else { &normalized[..cut] == base };
+    if inside { normalized[cut + 1..].to_owned() } else { normalized }
 }
 
 /// Where a file out of the session's folder lies.
@@ -256,10 +261,22 @@ fn push_files(dir: &ChangeDir<'_>, depth: usize, rows: &mut Vec<AnyElement>, the
 mod tests {
     use model::FileChange;
 
-    use super::build;
+    use super::{build, relative_path};
 
     fn change(path: &str, added: u32) -> FileChange {
         FileChange { path: path.into(), kind: model::ChangeKind::Modified, added, removed: 1, edits: 1 }
+    }
+
+    /// A folder of another spelling is inside only where the file system ignores case, and
+    /// a case mapping that changes the byte length never cuts a path in the middle.
+    #[test]
+    fn a_folder_is_inside_by_the_file_systems_rule_for_case() {
+        assert_eq!(relative_path("/w/project/a.rs", "/w/project"), "a.rs");
+        let sibling = relative_path("/w/Project/a.rs", "/w/project");
+        assert_eq!(sibling == "a.rs", cfg!(windows), "{sibling}");
+        for (path, cwd) in [("/ẞ/é", "/ß"), ("/ß/é", "/ẞ")] {
+            assert!(!relative_path(path, cwd).is_empty(), "{path} under {cwd}");
+        }
     }
 
     #[test]

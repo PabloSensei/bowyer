@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -38,7 +39,7 @@ pub mod usage;
 pub use acp::{Answer, AskQuestion, PermissionAsk};
 
 pub use ide::{IdeLink, claude_config_home, find_ide, ide_for};
-pub use resolve::resolve_program;
+pub use resolve::{is_executable, resolve_program};
 
 /// How a headless turn treats actions that would ask for permission.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,7 +105,7 @@ pub struct TurnSpec {
 /// Whether the user turned Claude in Chrome on by default for Claude Code on this computer
 /// (`claudeInChromeDefaultEnabled` in `~/.claude.json`, or the one of `CLAUDE_CONFIG_DIR`).
 pub fn claude_chrome_default() -> bool {
-    let file = match std::env::var_os("CLAUDE_CONFIG_DIR") {
+    let file = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.to_string_lossy().trim().is_empty()) {
         Some(dir) => std::path::PathBuf::from(dir).join(".claude.json"),
         None => match std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
             Some(home) => std::path::PathBuf::from(home).join(".claude.json"),
@@ -132,7 +133,7 @@ pub enum McpConfig {
 /// file the turn still runs, only without the memory.
 pub fn place_mcp_config(spec: &mut TurnSpec) {
     if let (Some(ssh), Some(McpConfig::Text(config))) = (&spec.ssh, &spec.mcp_config) {
-        let run = format!("{}-{}", now_ms(), std::process::id());
+        let run = run_name();
         spec.mcp_config = write_mcp_config(ssh, &run, config).ok().map(McpConfig::Placed);
     }
 }
@@ -556,6 +557,15 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Distinguishes runs of this process started in the same millisecond on one host.
+static RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// A run's name on its host: the time, the process and a counter, so two turns started
+/// together do not share their files.
+fn run_name() -> String {
+    format!("{}-{}-{}", now_ms(), std::process::id(), RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Puts a turn's MCP config on the host, readable by its owner only, next to the run's other
 /// files (they go after two days), and returns its path.
 fn write_mcp_config(ssh: &envs::SshEnvironment, run: &str, config: &str) -> io::Result<String> {
@@ -579,7 +589,7 @@ pub fn start(spec: TurnSpec) -> io::Result<Turn> {
     // run detached.
     let acp = talks_both_ways(&spec.harness);
     // Either way the run has a name on the host, under which its process id is kept.
-    let run = spec.ssh.as_ref().map(|_| format!("{}-{}", now_ms(), std::process::id()));
+    let run = spec.ssh.as_ref().map(|_| run_name());
     if spec.harness == HarnessKind::Claude
         && let (Some(ssh), Some(config), Some(run)) = (&spec.ssh, &spec.mcp_config, &run)
     {
@@ -1344,6 +1354,13 @@ mod tests {
         let Some(McpConfig::Placed(path)) = turn.mcp_config else { panic!("not placed: {:?}", turn.mcp_config) };
         let check = ssh.run("sh", &["-c", &format!("cat \"{path}\"; rm -f \"{path}\"")], None).unwrap();
         assert_eq!(check.trim(), r#"{"mcpServers":{"x":{}}}"#);
+    }
+
+    /// Two turns started together on a host keep their files apart.
+    #[test]
+    fn runs_started_together_get_different_names() {
+        let names: HashSet<String> = (0..8).map(|_| run_name()).collect();
+        assert_eq!(names.len(), 8);
     }
 
     /// Without a host there is nothing to put anywhere.

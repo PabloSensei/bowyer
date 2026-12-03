@@ -385,6 +385,7 @@ mod tests {
             key: SessionKey { env, harness: HarnessKind::Claude, id: id.into() },
             title: title.into(),
             first_prompt: Some(format!("{title} please")),
+            first_attachment: false,
             cwd: Some("/w".into()),
             git_branch: None,
             model: None,

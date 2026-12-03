@@ -227,12 +227,30 @@ impl Shell {
         if let Some(release) = &state.release {
             let installable = release.package.as_ref().is_some_and(|package| install.format() == Some(package.format()));
             if installable && public_key().is_some() {
-                actions = actions.child(
-                    action_button("update-install", t("update.install"), theme)
-                        .bg(theme.accent)
-                        .text_color(theme.over_accent)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx))),
-                );
+                if state.installing {
+                    // The click is taken: the button names what happens and does nothing more.
+                    actions = actions.child(
+                        div()
+                            .id("update-install")
+                            .flex()
+                            .items_center()
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(12.5))
+                            .text_color(theme.text_disabled)
+                            .child(t("update.installing_button")),
+                    );
+                } else {
+                    actions = actions.child(
+                        action_button("update-install", t("update.install"), theme)
+                            .bg(theme.accent)
+                            .text_color(theme.over_accent)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx))),
+                    );
+                }
             } else {
                 hint = Some(if public_key().is_none() {
                     t("update.no_key")

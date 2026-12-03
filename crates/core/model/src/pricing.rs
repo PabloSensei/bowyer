@@ -24,12 +24,15 @@ impl Price {
 
     /// The cost of these tokens in USD.
     pub fn cost(&self, usage: &Usage) -> f64 {
-        let short_writes = usage.cache_write.saturating_sub(usage.cache_write_long);
+        // `cache_write_long` is a part of `cache_write`: clamp it so a reader that gives
+        // more long writes than writes bills no token twice and none that was not written.
+        let long_writes = usage.cache_write_long.min(usage.cache_write);
+        let short_writes = usage.cache_write - long_writes;
         (usage.input as f64 * self.input
             + usage.output as f64 * self.output
             + usage.cache_read as f64 * self.cache_read
             + short_writes as f64 * self.cache_write
-            + usage.cache_write_long as f64 * self.cache_write_long)
+            + long_writes as f64 * self.cache_write_long)
             / 1e6
     }
 }
@@ -154,15 +157,21 @@ fn deepseek_peak(timestamp_ms: i64) -> bool {
     !weekend && ((1..4).contains(&hour) || (6..10).contains(&hour))
 }
 
+/// Whether a call of `model` with `context` tokens sees a prompt long enough for its own
+/// price.
+fn long_prompt(model: &str, context: u64) -> bool {
+    let lower = model.to_ascii_lowercase();
+    // Only Haiku 5 costs more for long prompts.
+    lower.contains("haiku") && claude_version(&lower).is_none_or(|(major, _)| major >= 5) && context > 100_000
+}
+
 /// The name a call's tokens are summed under: the model, with a mark when the call falls
 /// under a different price of the same model.
 pub fn bucket(model: &str, usage: &Usage, timestamp_ms: i64) -> String {
-    let lower = model.to_ascii_lowercase();
-    // Only Haiku 5 costs more for long prompts.
-    if lower.contains("haiku") && claude_version(&lower).is_none_or(|(major, _)| major >= 5) && usage.context() > 100_000 {
+    if long_prompt(model, usage.context()) {
         return format!("{model}{LONG_PROMPT}");
     }
-    if lower.contains("deepseek") && deepseek_peak(timestamp_ms) {
+    if model.to_ascii_lowercase().contains("deepseek") && deepseek_peak(timestamp_ms) {
         return format!("{model}{PEAK}");
     }
     model.to_owned()
@@ -215,10 +224,19 @@ pub fn cache_state(model: &str, total: &Usage, last_call_ms: i64, now_ms: i64) -
     }
 }
 
+/// The price of a model for a context of `context` tokens: the long-prompt bucket once a
+/// Haiku 5 call is that long, so an estimate costs what its call would.
+fn price_for(model: &str, context: u64) -> Option<Price> {
+    if long_prompt(model, context) {
+        return price_of(&format!("{model}{LONG_PROMPT}"));
+    }
+    price_of(model)
+}
+
 /// What it costs to send the current context once more: the floor of the next turn, and
 /// the input of a compaction. `warm` reads it from the cache, cold writes it again.
 pub fn context_cost(model: &str, context: u64, warm: bool, long_cache: bool) -> Option<f64> {
-    let price = price_of(model)?;
+    let price = price_for(model, context)?;
     let per_token = if warm {
         price.cache_read
     } else if long_cache {
@@ -279,7 +297,7 @@ pub fn compact_bet(model: &str, context: u64, long_cache: bool) -> Option<Compac
 /// A compaction reads the whole context and writes a summary; the summary is about a
 /// twentieth of the context, between 2K and 20K tokens.
 pub fn compact_cost(model: &str, context: u64, warm: bool, long_cache: bool) -> Option<f64> {
-    let price = price_of(model)?;
+    let price = price_for(model, context)?;
     let summary = (context / 20).clamp(2_000, 20_000);
     Some(context_cost(model, context, warm, long_cache)? + summary as f64 * price.output / 1e6)
 }
@@ -332,6 +350,19 @@ mod tests {
         assert!((cost - 0.004_015_88).abs() < 1e-9, "{cost}");
     }
 
+    /// The long-lived writes are a part of all writes: a reader that reports more of them
+    /// than there were still bills every token once, at the hourly rate, and no other.
+    #[test]
+    fn a_long_write_beyond_the_whole_write_is_clamped() {
+        let price = price_of("claude-sonnet-5-5").unwrap();
+        let split = Usage { cache_write: 100, cache_write_long: 40, ..Default::default() };
+        let cost = price.cost(&split);
+        assert!((cost - (60. * price.cache_write + 40. * price.cache_write_long) / 1e6).abs() < 1e-12, "{cost}");
+        let too_long = Usage { cache_write: 100, cache_write_long: 150, ..Default::default() };
+        let cost = price.cost(&too_long);
+        assert!((cost - 100. * price.cache_write_long / 1e6).abs() < 1e-12, "{cost}");
+    }
+
     #[test]
     fn buckets_split_long_haiku_prompts_and_deepseek_peaks() {
         let long = Usage { cache_read: 150_000, ..Default::default() };
@@ -355,6 +386,20 @@ mod tests {
         assert_eq!(cache_state("claude-opus-5-5", &Usage::default(), 0, 600_000), Some(CacheState::Cold { since_ms: 300_000 }));
         assert!(matches!(cache_state("deepseek-v4.1-flash", &Usage::default(), 0, 5), Some(CacheState::Automatic { .. })));
         assert_eq!(cache_state("mystery", &Usage::default(), 0, 5), None);
+    }
+
+    /// The estimates of the cost panel use the long-prompt price once a Haiku 5 context
+    /// passes 100K, as the bucket of the call itself does.
+    #[test]
+    fn estimates_of_a_long_haiku_prompt_use_its_own_price() {
+        let short = context_cost("claude-haiku-5-5", 50_000, true, false).unwrap();
+        let long = context_cost("claude-haiku-5-5", 150_000, true, false).unwrap();
+        assert!((short - 0.000_5).abs() < 1e-12, "{short}");
+        assert!((long - 0.007_5).abs() < 1e-12, "{long}");
+        assert_eq!(context_cost("claude-haiku-5-5", 100_000, true, false), Some(0.001), "the mark is past 100K");
+        // The summary is written at the output price of the same bucket.
+        let compact = compact_cost("claude-haiku-5-5", 150_000, true, false).unwrap();
+        assert!((compact - (0.007_5 + 0.018_75)).abs() < 1e-12, "{compact}");
     }
 
     #[test]

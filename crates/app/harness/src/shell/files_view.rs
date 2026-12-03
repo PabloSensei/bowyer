@@ -39,6 +39,11 @@ pub(super) struct FilesState {
     loading: HashSet<String>,
     expanded: HashSet<String>,
     errors: HashMap<String, String>,
+    /// Counts the rereads after a turn wrote: an answer asked before the last one is not kept.
+    generation: u64,
+    /// A turn of the open session wrote since the folders were read: they are read again
+    /// once the tab shows.
+    stale: bool,
     /// What `.gitignore` leaves out, in one spelling (see [`same_path`]); empty outside a
     /// repository.
     ignored: Arc<HashSet<String>>,
@@ -52,6 +57,23 @@ fn same_path(path: &str) -> String {
 }
 
 impl FilesState {
+    /// Forgets the listings of closed folders read before a turn wrote and names the folders
+    /// to read again: the session's own and every open one. Their old listings stay until
+    /// the new ones come, so the tree neither empties nor loses its scroll meanwhile.
+    fn reload_paths(&mut self) -> Vec<String> {
+        self.generation = self.generation.wrapping_add(1);
+        self.stale = false;
+        self.loading.clear();
+        self.errors.clear();
+        let Some((_, root)) = &self.root else { return Vec::new() };
+        let mut paths = vec![root.clone()];
+        let mut open: Vec<String> = self.expanded.iter().cloned().collect();
+        open.sort();
+        paths.extend(open);
+        self.dirs.retain(|path, _| paths.contains(path));
+        paths
+    }
+
     /// Whether the entry or a folder above it is ignored.
     fn is_ignored(&self, path: &str) -> bool {
         if self.ignored.is_empty() {
@@ -186,27 +208,42 @@ impl Shell {
     }
 
     fn load_dir(&mut self, path: String, cx: &mut Context<Self>) {
+        self.read_dir_listing(path, false, cx);
+    }
+
+    /// Reads a folder for the tree; `again` is a reread after a turn, whose folder may be
+    /// gone with nothing to tell the user.
+    fn read_dir_listing(&mut self, path: String, again: bool, cx: &mut Context<Self>) {
         let Some(asked) = self.files.root.clone() else { return };
         let Some(env) = self.env_for(&asked.0) else { return };
         if !self.files.loading.insert(path.clone()) {
             return;
         }
+        let generation = self.files.generation;
         let dir = path.clone();
         let task = cx.background_spawn(async move { env.read_dir(&dir) });
         cx.spawn(async move |this, cx| {
             let listing = task.await;
             this.update(cx, |this, cx| {
-                if this.files.root.as_ref() != Some(&asked) {
+                if this.files.root.as_ref() != Some(&asked) || this.files.generation != generation {
                     return;
                 }
                 this.files.loading.remove(&path);
                 match listing {
                     Ok(mut entries) => {
                         entries.retain(|e| name_of(&e.path) != ".git");
+                        this.files.errors.remove(&path);
                         this.files.dirs.insert(path, Arc::new(entries));
                     }
                     Err(error) => {
-                        this.files.errors.insert(path, error.to_string());
+                        let message = error.to_string();
+                        // The root's error shows in its own place; a folder further down has
+                        // nowhere else, and an empty one would look like an empty folder.
+                        this.files.dirs.remove(&path);
+                        if path != asked.1 && !again {
+                            this.status = Some(format!("{path}: {message}"));
+                        }
+                        this.files.errors.insert(path, message);
                     }
                 }
                 cx.notify();
@@ -214,6 +251,21 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// A turn of the open session finished and may have written files: the Files tab reads
+    /// its folders again the next time it shows, not before (a host is not asked for a tab
+    /// nobody looks at).
+    pub(super) fn files_changed(&mut self) {
+        self.files.stale = true;
+    }
+
+    /// Reads the session's folder and the open ones again, with the open folders and the
+    /// scroll kept.
+    fn reload_files(&mut self, cx: &mut Context<Self>) {
+        for path in self.files.reload_paths() {
+            self.read_dir_listing(path, true, cx);
+        }
     }
 
     /// The rows of the tree: each entry with its depth, the contents of open folders after them.
@@ -253,6 +305,7 @@ impl Shell {
         let Some(open) = &self.open else { return };
         let Some(env) = self.env_for(&open.summary.key.env) else { return };
         self.diff_view = None;
+        self.commit_view = None;
         self.mission = None;
         self.preview = Some(Preview { path: path.clone(), body: PreviewBody::Loading, scroll: UniformListScrollHandle::new() });
         self.turn_view = None;
@@ -339,6 +392,8 @@ impl Shell {
                 self.load_dir(path, cx);
                 self.load_ignored(cx);
             }
+        } else if self.files.stale {
+            self.reload_files(cx);
         }
         let Some((_, root_path)) = root else {
             return div().p(px(16.)).text_color(theme.text_muted).child(t("live.no_folder")).into_any_element();
@@ -559,7 +614,9 @@ fn bytes_text(size: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LONG_LINE, PreviewBody, body_of, name_of, shown_line};
+    use super::{FilesState, LONG_LINE, PreviewBody, body_of, name_of, shown_line};
+    use model::EnvId;
+    use std::sync::Arc;
 
     #[test]
     fn a_long_line_is_cut() {
@@ -569,6 +626,26 @@ mod tests {
         assert_eq!(shown.chars().count(), LONG_LINE + 1);
         assert!(shown.ends_with('…'));
         assert!(matches!(body_of("min.js", long.into_bytes(), 0), PreviewBody::Text { ref lines, .. } if lines[0].chars().count() == LONG_LINE + 1));
+    }
+
+    #[test]
+    fn a_finished_turn_drops_the_listings_and_keeps_the_open_folders() {
+        let mut state = FilesState { root: Some((EnvId::local(), "/w".to_owned())), stale: true, ..Default::default() };
+        state.expanded.insert("/w/src".to_owned());
+        state.expanded.insert("/w/docs".to_owned());
+        for path in ["/w", "/w/src", "/w/closed"] {
+            state.dirs.insert(path.to_owned(), Arc::new(Vec::new()));
+        }
+        state.errors.insert("/w/gone".to_owned(), "no such folder".to_owned());
+        state.loading.insert("/w/src".to_owned());
+        let generation = state.generation;
+        let paths = state.reload_paths();
+        assert_eq!(paths, ["/w", "/w/docs", "/w/src"], "the session's folder and every open one are read again");
+        assert!(state.dirs.contains_key("/w") && state.dirs.contains_key("/w/src"), "what shows stays until the new listing comes");
+        assert!(!state.dirs.contains_key("/w/closed"), "a closed folder is read anew when it opens");
+        assert!(state.errors.is_empty() && state.loading.is_empty() && !state.stale);
+        assert!(state.expanded.contains("/w/src"), "the open folder stays open");
+        assert_ne!(state.generation, generation, "an answer asked before the turn is not kept");
     }
 
     #[test]

@@ -282,6 +282,7 @@ mod tests {
             key: SessionKey { env: model::EnvId::local(), harness: HarnessKind::Claude, id: "s".into() },
             title: "Double charge".into(),
             first_prompt: Some("SHOP-142: customers are charged twice".into()),
+            first_attachment: false,
             cwd: Some("/w/shop".into()),
             git_branch: Some("fix/shop-142".into()),
             model: None,

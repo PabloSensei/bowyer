@@ -39,12 +39,30 @@ fn resolve_in(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<(Pa
             }
         } else {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if is_executable(&candidate) {
                 return Some((candidate, Vec::new()));
             }
         }
     }
     None
+}
+
+/// Whether `path` is a file this system would run: on Unix it needs an execute bit, which a
+/// data file named like a harness has not.
+pub fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// What a shim in `dir` runs. A Node shim names `node.exe` beside it first (`IF EXIST
@@ -132,6 +150,19 @@ mod tests {
         std::fs::create_dir_all(&exe).unwrap();
         std::fs::write(exe.join("opencode.exe"), "").unwrap();
         assert_eq!(from_shim(dir.path(), EXE_SHIM), Some((exe.join("opencode.exe"), Vec::new())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_without_an_execute_bit_is_not_a_program() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_support::TempDir::new("resolve-exec");
+        let file = dir.path().join("claude");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(resolve_in("claude", [dir.path().to_path_buf()]), None);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_in("claude", [dir.path().to_path_buf()]), Some((file, Vec::new())));
     }
 
     #[cfg(windows)]

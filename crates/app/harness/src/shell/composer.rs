@@ -527,9 +527,15 @@ impl Shell {
         match command {
             Command::New => self.start_draft(summary.key.harness.clone(), window, cx),
             Command::Model => {
-                self.cycle_model(&summary.key.harness, cx);
-                let model = self.model_choice(&summary.key.harness).unwrap_or_else(|| t("model.default").to_owned());
-                self.status = Some(format!("{}: {model}", t("cmd.model")));
+                if super::live_view::opens_model_list(&summary.key.harness) {
+                    // The list the model button opens: the harness names the models itself.
+                    self.composer_menu = Some(super::live_view::ComposerMenu::Model);
+                    self.open_model_picker(summary.key.env.clone(), summary.key.harness.clone(), window, cx);
+                } else {
+                    self.cycle_model(&summary.key.harness, cx);
+                    let model = self.model_choice(&summary.key.harness).unwrap_or_else(|| t("model.default").to_owned());
+                    self.status = Some(format!("{}: {model}", t("cmd.model")));
+                }
             }
             Command::Permission => {
                 self.cycle_permission(cx);
@@ -680,6 +686,9 @@ impl Shell {
                                 completion.selected = ix;
                             }
                             this.accept_completion(window, cx);
+                            // The composer around would take the focus back from a list the
+                            // command opened, such as the model list's search.
+                            cx.stop_propagation();
                         }))
                 }))
                 .into_any_element(),

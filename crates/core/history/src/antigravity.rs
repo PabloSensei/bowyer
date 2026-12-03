@@ -509,12 +509,41 @@ fn conversation_of(path: &str) -> Option<(&str, &str)> {
     Some((logs, id))
 }
 
+/// The number at the end of a chunk's name: `transcript_full_10.jsonl` is the tenth piece.
+fn chunk_number(path: &str) -> Option<u64> {
+    let name = path.rsplit(['/', '\\']).next()?.strip_suffix(".jsonl")?;
+    let digits = name.as_bytes().iter().rev().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    name[name.len() - digits..].parse().ok()
+}
+
+/// Chunks in the order their pieces go: by the number in the name, so `_2` comes before
+/// `_10`; a name without a number first, then the path. One key, so the order is total.
+fn chunk_order(a: &str, b: &str) -> std::cmp::Ordering {
+    (chunk_number(a), a).cmp(&(chunk_number(b), b))
+}
+
+/// The logs folder of a file a conversation's transcript is joined from: one of the two
+/// transcripts, `logs/transcript.jsonl` and `logs/transcript_full.jsonl`, or one of their
+/// chunks, `logs/chunks/<transcript|transcript_full>/<piece>.jsonl`. `true` for a transcript.
+fn logs_of(path: &str) -> Option<(&str, bool)> {
+    let (dir, name) = path.rsplit_once(['/', '\\'])?;
+    if name == "transcript.jsonl" || name == "transcript_full.jsonl" {
+        return Some((dir, true));
+    }
+    let (chunks, pieces) = dir.rsplit_once(['/', '\\'])?;
+    let (logs, chunks_name) = chunks.rsplit_once(['/', '\\'])?;
+    (chunks_name == "chunks" && matches!(pieces, "transcript" | "transcript_full") && name.ends_with(".jsonl")).then_some((logs, false))
+}
+
 /// The steps of the conversation whose logs are in `logs`.
 fn read_steps(env: &dyn Environment, logs: &str) -> io::Result<Vec<Value>> {
     let read = |name: &str| env.read(&env.join(logs, name), ReadRange::All).unwrap_or_default();
     let joined = |name: &str| {
         let mut pieces: Vec<FileMeta> = env.find_files(&env.join(&env.join(logs, "chunks"), name), ".jsonl", 1).unwrap_or_default();
-        pieces.sort_by(|a, b| a.path.cmp(&b.path));
+        pieces.sort_by(|a, b| chunk_order(&a.path, &b.path));
         let mut bytes = Vec::new();
         for piece in pieces {
             bytes.extend(env.read(&piece.path, ReadRange::All).unwrap_or_default());
@@ -540,11 +569,22 @@ impl HistorySource for AntigravitySource {
     fn scan(&self, env: &dyn Environment, known: &dyn KnownSummaries, _cache: &Path) -> io::Result<Vec<SessionSummary>> {
         let gemini = gemini_dir(env)?;
         let mut files: HashMap<String, FileMeta> = HashMap::new();
+        // Per logs folder, the sizes of the transcripts and their chunks added up and the
+        // newest change among them: a growing `transcript_full.jsonl` or a new chunk changes
+        // it even when `transcript.jsonl` stays as it was.
+        let mut stamps: HashMap<String, (u64, i64)> = HashMap::new();
         for dir in DATA_DIRS {
             let brain = env.join(&env.join(&gemini, dir), "brain");
-            let mut found = env.find_files(&brain, "transcript.jsonl", 4).unwrap_or_default();
-            found.extend(env.find_files(&brain, "transcript_full.jsonl", 4).unwrap_or_default());
-            for meta in found {
+            // One listing (one round trip on a host) finds the transcripts and their chunks,
+            // `<id>/.system_generated/logs/chunks/<name>/<piece>.jsonl` six folders down.
+            for meta in env.find_files(&brain, ".jsonl", 6).unwrap_or_default() {
+                let Some((logs, transcript)) = logs_of(&meta.path) else { continue };
+                let stamp = stamps.entry(logs.to_owned()).or_default();
+                stamp.0 += meta.size;
+                stamp.1 = stamp.1.max(meta.modified_ms);
+                if !transcript {
+                    continue;
+                }
                 let Some((_, id)) = conversation_of(&meta.path) else { continue };
                 // One file stands for the conversation: the cut transcript, which has every
                 // step, when there is one; the newest of a conversation in two folders.
@@ -564,10 +604,13 @@ impl HistorySource for AntigravitySource {
         let mut sessions = Vec::new();
         for (id, meta) in files {
             let indexed = index.get(&id);
+            let Some((logs, _)) = conversation_of(&meta.path) else { continue };
+            let (size, modified_ms) = stamps.get(logs).copied().unwrap_or((meta.size, meta.modified_ms));
+            let stamp = SourceStamp { path: meta.path.clone(), size, modified_ms };
             let known = known.known(&meta.path);
             if let Some(summary) = &known
-                && summary.source.size == meta.size
-                && summary.source.modified_ms == meta.modified_ms
+                && summary.source.size == stamp.size
+                && summary.source.modified_ms == stamp.modified_ms
             {
                 let mut summary = summary.clone();
                 // A title set in the app after the last change of the transcript.
@@ -577,7 +620,6 @@ impl HistorySource for AntigravitySource {
                 sessions.push(summary);
                 continue;
             }
-            let Some((logs, _)) = conversation_of(&meta.path) else { continue };
             let steps = match read_steps(env, logs) {
                 Ok(steps) => steps,
                 Err(error) => {
@@ -587,14 +629,18 @@ impl HistorySource for AntigravitySource {
                 }
             };
             let parsed = parse(&steps);
-            if parsed.first_prompt.is_none() {
+            let title = indexed.map(|i| i.title.clone()).unwrap_or_default();
+            // A long conversation may begin after the first steps the files keep: what is
+            // left of it still shows when the index names it.
+            if parsed.first_prompt.is_none() && title.trim().is_empty() {
                 continue;
             }
             let updated = parsed.updated_ms.into_iter().chain(indexed.and_then(|i| i.updated_ms)).max();
             sessions.push(SessionSummary {
                 key: SessionKey { env: env.id(), harness: HarnessKind::Antigravity, id: id.clone() },
-                title: indexed.map(|i| i.title.clone()).unwrap_or_default(),
+                title,
                 first_prompt: parsed.first_prompt,
+                first_attachment: false,
                 cwd: indexed.and_then(|i| i.cwd.clone()),
                 git_branch: None,
                 model: last_model(&read_generations(env, &meta.path, Some(3))),
@@ -602,7 +648,7 @@ impl HistorySource for AntigravitySource {
                 updated_ms: updated.unwrap_or(meta.modified_ms),
                 turn: parsed.turn,
                 parent: indexed.and_then(|i| i.parent.clone()),
-                source: SourceStamp { path: meta.path.clone(), size: meta.size, modified_ms: meta.modified_ms },
+                source: stamp,
             });
         }
         Ok(sessions)
@@ -669,6 +715,30 @@ mod tests {
         let steps = merge_steps(&[cut.as_bytes(), &pieces, whole.as_bytes()]);
         assert_eq!(steps.len(), 3);
         assert_eq!(parse(&steps).first_prompt.as_deref(), Some("the whole prompt"));
+    }
+
+    /// Chunks are pieces of one text: `_2` must be read before `_10`, or a line cut between
+    /// them reads as nothing.
+    #[test]
+    fn chunks_follow_the_number_in_their_names() {
+        assert_eq!(chunk_number("/l/chunks/transcript_full/part_10.jsonl"), Some(10));
+        assert_eq!(chunk_number("/l/chunks/transcript_full/part.jsonl"), None);
+        let mut names = vec!["/l/part_10.jsonl", "/l/part_2.jsonl", "/l/part_1.jsonl", "/l/part.jsonl"];
+        names.sort_by(|a, b| chunk_order(a, b));
+        assert_eq!(names, ["/l/part.jsonl", "/l/part_1.jsonl", "/l/part_2.jsonl", "/l/part_10.jsonl"]);
+
+        let dir = TempDir::new("antigravity_chunks");
+        let logs = dir.path().join("logs");
+        let chunks = logs.join("chunks/transcript_full");
+        std::fs::create_dir_all(&chunks).unwrap();
+        let step = line(serde_json::json!({"step_index": 7, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "late piece"}));
+        let cut = step.len() / 2;
+        std::fs::write(chunks.join("transcript_full_2.jsonl"), &step[..cut]).unwrap();
+        std::fs::write(chunks.join("transcript_full_10.jsonl"), &step[cut..]).unwrap();
+        let env = LocalEnvironment::with_home(dir.path());
+        let steps = read_steps(&env, logs.to_str().unwrap()).unwrap();
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0]["content"], "late piece");
     }
 
     /// A protocol buffer field: `(number, value)` with a number or bytes.
@@ -758,6 +828,75 @@ mod tests {
         let answer = &transcript.entries[1];
         assert_eq!(answer.usage, Some(transcript.total_usage), "both answers went into one entry");
         assert_eq!(answer.model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    /// A long conversation whose files begin after its first steps (the module's own
+    /// account of them): what is left of it is listed, named by the index. One that no
+    /// index names (the IDE keeps none) and no prompt names still stays out.
+    #[test]
+    fn a_conversation_whose_files_begin_late_still_shows() {
+        let dir = TempDir::new("antigravity_tail");
+        let gemini = dir.path().join(".gemini");
+        let answer = line(serde_json::json!({"step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-03-01T10:05:00Z", "content": "The last answer of a long chat."}));
+        let logs = gemini.join("antigravity/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), &answer).unwrap();
+        let ide = gemini.join("antigravity-ide/brain/99999999-2222-3333-4444-555555555555/.system_generated/logs");
+        std::fs::create_dir_all(&ide).unwrap();
+        std::fs::write(ide.join("transcript_full.jsonl"), &answer).unwrap();
+        let index = Connection::open(gemini.join("antigravity/conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id text, title text, preview text, workspace_uris text, last_modified_time datetime, parent_conversation_id text);
+                 INSERT INTO conversation_summaries VALUES ('11111111-2222-3333-4444-555555555555', 'A long chat', '', '[\"file:///work/app\"]', '2026-03-01 10:05:00+00:00', '');",
+            )
+            .unwrap();
+        drop(index);
+        let sessions = AntigravitySource.scan(&LocalEnvironment::with_home(dir.path()), &(), dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1, "only the conversation the index names: {sessions:?}");
+        assert_eq!(sessions[0].title, "A long chat");
+        assert_eq!(sessions[0].first_prompt, None);
+        assert_eq!(sessions[0].display_title(), "A long chat");
+        let transcript = AntigravitySource.load(&LocalEnvironment::with_home(dir.path()), &sessions[0], dir.path()).unwrap();
+        assert!(matches!(&transcript.entries[0].blocks[0], Block::Text { text } if text == "The last answer of a long chat."));
+    }
+
+    /// A chunk or `transcript_full.jsonl` that grows changes the scan's stamp: the title and
+    /// the turn are read again even when `transcript.jsonl` itself did not change.
+    #[test]
+    fn a_new_chunk_makes_the_scan_read_the_conversation_again() {
+        assert_eq!(logs_of("/b/c/.system_generated/logs/transcript_full.jsonl"), Some(("/b/c/.system_generated/logs", true)));
+        assert_eq!(logs_of("/b/c/.system_generated/logs/chunks/transcript/part_3.jsonl"), Some(("/b/c/.system_generated/logs", false)));
+        assert_eq!(logs_of("/b/c/.system_generated/logs/other.jsonl"), None);
+        let dir = TempDir::new("antigravity_stamp");
+        let gemini = dir.path().join(".gemini");
+        let logs = gemini.join("antigravity/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let answer = line(serde_json::json!({"step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-03-01T10:05:00Z", "content": "The last answer."}));
+        std::fs::write(logs.join("transcript.jsonl"), &answer).unwrap();
+        let index = Connection::open(gemini.join("antigravity/conversation_summaries.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id text, title text, preview text, workspace_uris text, last_modified_time datetime, parent_conversation_id text);
+                 INSERT INTO conversation_summaries VALUES ('11111111-2222-3333-4444-555555555555', 'A long chat', '', '[]', '2026-03-01 10:05:00+00:00', '');",
+            )
+            .unwrap();
+        drop(index);
+        let env = LocalEnvironment::with_home(dir.path());
+        let first = AntigravitySource.scan(&env, &(), dir.path()).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].first_prompt, None);
+        let known: HashMap<String, SessionSummary> = first.iter().map(|summary| (summary.source.path.clone(), summary.clone())).collect();
+
+        let chunks = logs.join("chunks/transcript_full");
+        std::fs::create_dir_all(&chunks).unwrap();
+        let prompt = line(serde_json::json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-03-01T10:00:00Z", "content": "<USER_REQUEST>The prompt</USER_REQUEST>"}));
+        std::fs::write(chunks.join("transcript_full_1.jsonl"), prompt).unwrap();
+
+        let again = AntigravitySource.scan(&env, &|path: &str| known.get(path).cloned(), dir.path()).unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].first_prompt.as_deref(), Some("The prompt"));
+        assert_ne!(again[0].source.size, first[0].source.size, "the chunk is part of the stamp");
     }
 
     #[test]

@@ -44,6 +44,7 @@ pub(super) struct MonthSum {
     pub(super) usd: f64,
     pub(super) complete: bool,
     pub(super) sessions: usize,
+    pub(super) unread: usize,
 }
 
 /// The tokens of this month per session, with the stamp of the history they came from:
@@ -226,6 +227,7 @@ impl Shell {
             // A session resumed into a new file repeats the calls before it: each counts once.
             let mut sum = model::UsageSum::default();
             let mut counted = 0;
+            let mut unread = 0usize;
             for summary in &sessions {
                 let stamp = summary.updated_ms;
                 let known = cache.lock().ok().and_then(|cache| {
@@ -234,7 +236,13 @@ impl Shell {
                 let usage = match known {
                     Some(usage) => usage,
                     None => {
-                        let Ok(transcript) = source.load(&*env, summary, &remote) else { continue };
+                        let transcript = match source.load(&*env, summary, &remote) {
+                            Ok(transcript) => transcript,
+                            Err(_) => {
+                                unread += 1;
+                                continue;
+                            }
+                        };
                         let usage = transcript.spent_since(start);
                         if let Ok(mut cache) = cache.lock() {
                             cache.insert(summary.key.clone(), (start, stamp, usage.clone()));
@@ -248,7 +256,7 @@ impl Shell {
                 sum.add_session(&usage);
             }
             let (usd, complete) = pricing::session_cost(&sum.buckets);
-            Some(MonthSum { usd, complete, sessions: counted })
+            Some(MonthSum { usd, complete, sessions: counted, unread })
         });
         cx.spawn(async move |this, cx| {
             let sum = task.await;
@@ -397,6 +405,10 @@ fn month_view(month: Option<&MonthState>, theme: &Theme) -> AnyElement {
         None => muted(t("plan.counting"), theme),
         Some(sum) => {
             let mut note = t("plan.month_note").replace("{n}", &sum.sessions.to_string());
+            // A missing session and a missing price both leave the total short: name each.
+            if sum.unread > 0 {
+                note = format!("{note} · {}", t("plan.unread").replace("{n}", &sum.unread.to_string()));
+            }
             if !sum.complete {
                 note = format!("{note} · {}", t("plan.partial"));
             }

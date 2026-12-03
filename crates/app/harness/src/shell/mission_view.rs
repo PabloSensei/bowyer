@@ -12,7 +12,7 @@ use model::{EnvId, HarnessKind, SessionKey};
 use ui_kit::prelude::*;
 use ui_kit::*;
 
-use super::{HarnessColor, MONO, critter, hex, RowStatus, Shell, ago, now_ms, row_status};
+use super::{HarnessColor, MONO, critter, hex, RowStatus, Shell, ago, now_ms, row_status, session_title};
 use crate::i18n::t;
 use crate::mission::{CardLine, ToolState, activity, card_lines, growth, last_turn_usage};
 
@@ -175,7 +175,7 @@ impl Shell {
         let mut cards: Vec<Card> = Vec::new();
         for run in &self.runs {
             let title = (!run.key.id.is_empty())
-                .then(|| self.summary(&run.key).map(|summary| self.placements.get(&run.key).and_then(|p| p.title.clone()).unwrap_or_else(|| summary.display_title())))
+                .then(|| self.summary(&run.key).map(|summary| self.placements.get(&run.key).and_then(|p| p.title.clone()).unwrap_or_else(|| session_title(summary))))
                 .flatten()
                 .unwrap_or_else(|| model::shorten(run.spec.prompt.lines().next().unwrap_or(""), 80));
             let asks: Vec<CardAsk> = run
@@ -242,7 +242,7 @@ impl Shell {
                     RowStatus::YourTurn => CardState::Done,
                 };
                 let preview = self.mission.as_ref().and_then(|mission| mission.previews.get(&summary.key));
-                let title = self.placements.get(&summary.key).and_then(|p| p.title.clone()).unwrap_or_else(|| summary.display_title());
+                let title = self.placements.get(&summary.key).and_then(|p| p.title.clone()).unwrap_or_else(|| session_title(summary));
                 Some((
                     summary.updated_ms,
                     Card {

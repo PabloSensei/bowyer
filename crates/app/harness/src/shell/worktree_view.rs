@@ -35,6 +35,13 @@ pub(super) fn in_worktree(cwd: &str) -> bool {
     cwd.replace('\\', "/").contains(&format!("/{MARKER}/"))
 }
 
+/// Whether `path` is `folder` or below it, compared by whole path components: a folder
+/// `/a/task-1` is not above `/a/task-10`. Both are plain paths, written with `/`.
+fn inside(path: &str, folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    path == folder || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
 impl Shell {
     /// Reads the branch of the open session in the background when it is in a worktree of
     /// Bowyer's and has not been read yet (`force` reads it again).
@@ -45,7 +52,7 @@ impl Shell {
         if !force && self.worktree.as_ref().is_some_and(|known| known.key == key) {
             return;
         }
-        if self.removed_worktrees.iter().any(|gone| cwd.replace('\\', "/").starts_with(&gone.replace('\\', "/"))) {
+        if self.removed_worktrees.iter().any(|gone| inside(&cwd.replace('\\', "/"), &gone.replace('\\', "/"))) {
             return;
         }
         let Some(env) = self.env_for(&key.env) else { return };
@@ -236,7 +243,7 @@ impl Shell {
     /// the folder could not even be removed).
     fn worktree_busy(&self, info: &Info) -> bool {
         let path = info.path.replace('\\', "/").to_lowercase();
-        self.runs.iter().any(|run| !run.finished && run.spec.cwd.replace('\\', "/").to_lowercase().starts_with(&path))
+        self.runs.iter().any(|run| !run.finished && inside(&run.spec.cwd.replace('\\', "/").to_lowercase(), &path))
     }
 
     /// What is ready for a merge or a discard: the branch, the environment, and the key.
@@ -254,7 +261,7 @@ impl Shell {
         let in_folder: Vec<SessionKey> = self
             .summaries
             .iter()
-            .filter(|summary| summary.cwd.as_deref().is_some_and(|cwd| cwd.replace('\\', "/").to_lowercase().starts_with(&path)))
+            .filter(|summary| summary.cwd.as_deref().is_some_and(|cwd| inside(&cwd.replace('\\', "/").to_lowercase(), &path)))
             .map(|summary| summary.key.clone())
             .collect();
         self.close_terminals_of(|owner| in_folder.contains(owner) || *owner == key, cx);
@@ -332,7 +339,7 @@ impl Shell {
 
     pub(super) fn folder_gone(&self, key: &SessionKey, cwd: &str) -> bool {
         let plain = cwd.replace('\\', "/").to_lowercase();
-        self.removed_worktrees.iter().any(|gone| plain.starts_with(&gone.replace('\\', "/").to_lowercase()))
+        self.removed_worktrees.iter().any(|gone| inside(&plain, &gone.replace('\\', "/").to_lowercase()))
             || (key.env.is_local() && in_worktree(cwd) && !std::path::Path::new(cwd).is_dir())
     }
 }
@@ -350,4 +357,20 @@ fn button(id: &'static str, label: impl Into<SharedString>, main: bool, theme: &
         .when(main, |this| this.bg(theme.accent).text_color(theme.over_accent).font_weight(FontWeight::MEDIUM))
         .when(!main, |this| this.border_1().border_color(theme.border).hover(|style| style.bg(theme.hover)))
         .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inside;
+
+    #[test]
+    fn a_folder_is_matched_by_whole_path_components() {
+        assert!(inside("/a/task-1", "/a/task-1"));
+        assert!(inside("/a/task-1/src", "/a/task-1"));
+        assert!(!inside("/a/task-10", "/a/task-1"));
+        assert!(!inside("/a/task-1-old/x", "/a/task-1"));
+        assert!(!inside("/a/task-1", "/a/task-10"));
+        assert!(inside("c:/w/task/src", "c:/w/task"));
+        assert!(!inside("c:/w/task-10", "c:/w/task"));
+    }
 }

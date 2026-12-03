@@ -29,6 +29,8 @@ struct TurnDiff {
     /// The path under the session's folder, or the whole path outside it.
     shown: String,
     diff: Result<FileDiff, String>,
+    /// The file is above the diff limit: it changed, but its texts were not read.
+    too_large: bool,
     /// The file is as the turn left it.
     untouched: bool,
     /// The file is as it was before the turn.
@@ -41,7 +43,8 @@ fn under(path: &str, cwd: Option<&str>) -> String {
     if let Some(cwd) = cwd {
         let cwd = cwd.replace('\\', "/");
         let cwd = cwd.trim_end_matches('/');
-        let windows = path_slashes.as_bytes().get(1) == Some(&b':');
+        // A drive or a UNC share: Windows paths, whose case does not count.
+        let windows = path_slashes.as_bytes().get(1) == Some(&b':') || path_slashes.starts_with("//");
         if let Some(head) = path_slashes.get(..cwd.len())
             && (if windows { head.eq_ignore_ascii_case(cwd) } else { head == cwd })
             && let Some(rest) = path_slashes[cwd.len()..].strip_prefix('/')
@@ -104,12 +107,17 @@ impl Shell {
                     let shown = under(&path, cwd.as_deref());
                     match state {
                         Ok(state) => TurnDiff {
-                            diff: Ok(vcs::text_diff(&shown, state.before.as_deref(), state.after.as_deref())),
+                            diff: Ok(if state.too_large {
+                                FileDiff { header: Vec::new(), hunks: Vec::new(), binary: false, raw: Vec::new() }
+                            } else {
+                                vcs::text_diff(&shown, state.before.as_deref(), state.after.as_deref())
+                            }),
+                            too_large: state.too_large,
                             untouched: state.untouched(),
                             as_before: state.as_before(),
                             shown,
                         },
-                        Err(error) => TurnDiff { shown, diff: Err(error.to_string()), untouched: false, as_before: false },
+                        Err(error) => TurnDiff { shown, diff: Err(error.to_string()), too_large: false, untouched: false, as_before: false },
                     }
                 })
                 .collect::<Vec<_>>()
@@ -144,7 +152,8 @@ impl Shell {
             Some(t("turn.no_backup"))
         } else if files.iter().all(|file| file.as_before) {
             Some(t("turn.as_before"))
-        } else if files.iter().any(|file| !file.untouched) {
+        } else if files.iter().any(|file| !file.too_large && !file.untouched) {
+            // A file too large to show is checked by the undo itself, which reads it whole.
             Some(t("turn.changed_since"))
         } else {
             None
@@ -153,7 +162,13 @@ impl Shell {
 
     fn undo_turn(&mut self, cx: &mut Context<Self>) {
         let loaded = self.turn_view.as_ref().is_some_and(|view| view.files.is_some() && !view.busy);
-        if !loaded || self.turn_blocked().is_some() {
+        if !loaded {
+            return;
+        }
+        if let Some(reason) = self.turn_blocked() {
+            // A turn of the session may be writing its files right now: say why undo waits.
+            self.status = Some(reason.to_owned());
+            cx.notify();
             return;
         }
         let Some((env, dir, _, files)) = self.turn_place() else { return };
@@ -258,11 +273,15 @@ impl Shell {
                             .font_family("Inter")
                             .text_size(px(12.5))
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(file.shown.clone()))
-                            .when(!file.untouched && !file.as_before && file.diff.is_ok(), |this| {
+                            .when(!file.untouched && !file.as_before && !file.too_large && file.diff.is_ok(), |this| {
                                 this.child(div().text_color(theme.text_muted).child(t("turn.file_changed")))
                             })
                             .into_any_element(),
                     );
+                    if file.too_large {
+                        cards.push(note(t("turn.too_large").to_owned()));
+                        continue;
+                    }
                     let diff = match &file.diff {
                         Ok(diff) => diff,
                         Err(error) => {
@@ -317,6 +336,7 @@ mod tests {
     #[test]
     fn a_file_shows_under_the_session_folder() {
         assert_eq!(under("C:\\Work\\App\\src\\a.rs", Some("c:\\work\\app")), "src/a.rs");
+        assert_eq!(under("\\\\SERVER\\Share\\App\\src\\a.rs", Some("\\\\server\\share\\app")), "src/a.rs", "a UNC share is a Windows path too");
         assert_eq!(under("/home/u/app/src/a.rs", Some("/home/u/app/")), "src/a.rs");
         assert_eq!(under("/home/u/apps/a.rs", Some("/home/u/app")), "/home/u/apps/a.rs");
         assert_eq!(under("/home/u/App/a.rs", Some("/home/u/app")), "/home/u/App/a.rs", "case counts off Windows");

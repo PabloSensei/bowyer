@@ -13,7 +13,7 @@ mod vscode;
 pub use draft::{ThemeDraft, TokenGroup, token_group};
 pub use format::{ThemeError, ThemeFile};
 pub use icls::from_icls;
-pub use library::{ThemeDefinition, ThemeLibrary, slug, themes_folder};
+pub use library::{ThemeDefinition, ThemeLibrary, slug, theme_id, themes_folder};
 pub use vscode::from_vscode;
 
 /// A colour in sRGB, each channel in 0..=1.

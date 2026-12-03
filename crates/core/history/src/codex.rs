@@ -44,12 +44,21 @@ fn file_id(path: &str) -> String {
     }
 }
 
+/// A message content of pictures or files and no text: the session has no prompt to name it
+/// by.
+fn attachment_only(content: &Value) -> bool {
+    let Some(items) = content.as_array() else { return false };
+    let has = |kind: &str| items.iter().any(|item| item.get("type").and_then(Value::as_str) == Some(kind));
+    !has("input_text") && (has("input_image") || has("input_file"))
+}
+
 /// What the start of a session file says of it.
 fn summary_of_head(env: &dyn Environment, meta: &envs::FileMeta, head: &str) -> SessionSummary {
     let mut summary = SessionSummary {
         key: SessionKey { env: env.id(), harness: HarnessKind::Codex, id: file_id(&meta.path) },
         title: String::new(),
         first_prompt: None,
+        first_attachment: false,
         cwd: None,
         git_branch: None,
         model: None,
@@ -76,13 +85,17 @@ fn summary_of_head(env: &dyn Environment, meta: &envs::FileMeta, head: &str) -> 
             Some("turn_context") if summary.model.is_none() => {
                 summary.model = payload.get("model").and_then(Value::as_str).map(str::to_owned);
             }
-            Some("response_item") if summary.first_prompt.is_none()
-                && payload.get("role").and_then(Value::as_str) == Some("user") => {
-                    let text = text_of(payload.get("content").unwrap_or(&Value::Null));
+            Some("response_item") if payload.get("role").and_then(Value::as_str) == Some("user") => {
+                if summary.first_prompt.is_none() {
+                    let content = payload.get("content").unwrap_or(&Value::Null);
+                    let text = text_of(content);
                     if !text.trim().is_empty() && !injected(&text) {
                         summary.first_prompt = Some(model::shorten(text.trim(), 500));
+                    } else if attachment_only(content) {
+                        summary.first_attachment = true;
                     }
                 }
+            }
             _ => {}
         }
     }
@@ -121,7 +134,7 @@ impl HistorySource for CodexSource {
                     }
                 };
                 let summary = summary_of_head(env, &meta, &String::from_utf8_lossy(&head));
-                if summary.first_prompt.is_some() || meta.size <= read || read >= LONG_HEAD_BYTES {
+                if summary.first_prompt.is_some() || summary.first_attachment || meta.size <= read || read >= LONG_HEAD_BYTES {
                     break Some(summary);
                 }
                 read = LONG_HEAD_BYTES;
@@ -130,7 +143,7 @@ impl HistorySource for CodexSource {
                 sessions.extend(known);
                 continue;
             };
-            if summary.first_prompt.is_some() {
+            if summary.first_prompt.is_some() || summary.first_attachment {
                 // Where the turn stands, for a session written lately: from the end of its file.
                 if meta.modified_ms >= crate::now_ms() - TURN_WINDOW_MS
                     && let Ok(tail) = env.read(&meta.path, ReadRange::Tail(TAIL_BYTES))
@@ -140,7 +153,7 @@ impl HistorySource for CodexSource {
                 sessions.push(summary);
             }
         }
-        Ok(sessions)
+        Ok(crate::newest_per_key(sessions))
     }
 
     fn load(&self, env: &dyn Environment, summary: &SessionSummary, _cache: &Path) -> io::Result<Transcript> {
@@ -195,12 +208,15 @@ pub fn parse_transcript(text: &str) -> Transcript {
             }, true),
             "event_msg" if payload_type == "token_count" => {
                 // Codex repeats its last count when only the rate limits changed: a call is
-                // a count whose total moved.
+                // a count whose total moved. A count without usage (only rate limits) does
+                // not forget the last total, or the repeat after it would count again.
                 let total = payload.pointer("/info/total_token_usage");
                 if total.is_some() && total == last_total.as_ref() {
                     continue;
                 }
-                last_total = total.cloned();
+                if total.is_some() {
+                    last_total = total.cloned();
+                }
                 if let Some(last) = payload.pointer("/info/last_token_usage") {
                     // The per-call record prices the session and its days.
                     let model = transcript.model.clone();
@@ -225,7 +241,14 @@ pub fn parse_transcript(text: &str) -> Transcript {
                     push(&mut transcript, role, timestamp_ms, Block::Text { text }, false);
                 }
                 "reasoning" => {
-                    let text = text_of(payload.get("summary").unwrap_or(&Value::Null));
+                    // The summary first; a reasoning item that has none keeps its words in
+                    // `content` (a list of `reasoning_text` or `text` parts).
+                    let summary = text_of(payload.get("summary").unwrap_or(&Value::Null));
+                    let text = if summary.is_empty() {
+                        text_of(payload.get("content").unwrap_or(&Value::Null))
+                    } else {
+                        summary
+                    };
                     if !text.is_empty() {
                         push(&mut transcript, Role::Assistant, timestamp_ms, Block::Thinking { text }, false);
                     }
@@ -427,6 +450,27 @@ mod tests {
         assert_eq!(sessions[0].cwd.as_deref(), Some("/work/api"));
     }
 
+    /// A copied rollout has the same session id: one row stands for both, and it is the newer
+    /// file, so opening it opens what was written last.
+    #[test]
+    fn a_copied_rollout_with_the_same_id_keeps_the_newer_copy() {
+        let dir = TempDir::new("codex_scan_copy");
+        let day = dir.path().join(".codex/sessions/2026/10/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = |prompt: &str| {
+            let meta = serde_json::json!({"timestamp": "2026-10-01T09:00:00.000Z", "type": "session_meta", "payload": {"id": "same-id", "timestamp": "2026-10-01T09:00:00.000Z", "cwd": "/work/api"}});
+            let user = serde_json::json!({"timestamp": "2026-10-01T09:00:01.000Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}});
+            format!("{meta}\n{user}\n")
+        };
+        std::fs::write(day.join("rollout-2026-10-01T09-00-00-a.jsonl"), rollout("older copy")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(day.join("rollout-2026-10-01T09-00-00-b.jsonl"), rollout("newer copy")).unwrap();
+        let sessions = CodexSource.scan(&LocalEnvironment::with_home(dir.path()), &(), dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1, "one row for one id");
+        assert_eq!(sessions[0].first_prompt.as_deref(), Some("newer copy"));
+        assert!(sessions[0].source.path.contains("-b.jsonl"), "{}", sessions[0].source.path);
+    }
+
     /// Codex repeats its last count when only the rate limits change: the call counts once,
     /// and its day is known.
     #[test]
@@ -438,6 +482,40 @@ mod tests {
         assert_eq!(once.usage_by_model.iter().map(|(_, usage)| usage.output).sum::<u64>(), 100);
         assert_eq!(once.usage_since(0), once.usage_by_model, "the calls have their days");
         assert_eq!(once.total_usage.output, 300, "the total is the harness's");
+    }
+
+    /// A count with no usage in it (only rate limits) between a count and its repeat does
+    /// not make the repeat a new call.
+    #[test]
+    fn a_count_without_usage_between_repeats_is_no_new_call() {
+        let count = ROLLOUT.lines().find(|line| line.contains("token_count")).unwrap();
+        let empty = r#"{"timestamp":"2026-10-01T09:00:05.200Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{}}}"#;
+        let once = parse_transcript(ROLLOUT);
+        let again = parse_transcript(&ROLLOUT.replacen(count, &format!("{count}\n{empty}\n{count}"), 1));
+        assert_eq!(again.usage_by_model, once.usage_by_model);
+        assert_eq!(again.total_usage, once.total_usage);
+    }
+
+    /// A reasoning item keeps its words when they are in `content` rather than `summary`;
+    /// a summary, when there is one, is what the window shows.
+    #[test]
+    fn reasoning_words_come_from_content_when_the_summary_is_empty() {
+        let line = |payload: &str| format!(r#"{{"timestamp":"2026-10-01T09:00:00Z","type":"response_item","payload":{payload}}}"#);
+        let content = line(r#"{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Look at the files."},{"type":"text","text":"Then edit."}]}"#);
+        let transcript = parse_transcript(&content);
+        let thinking: Vec<&str> = transcript
+            .entries
+            .iter()
+            .flat_map(|entry| &entry.blocks)
+            .filter_map(|block| match block {
+                Block::Thinking { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, ["Look at the files.\nThen edit."]);
+        let both = line(r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"Short."}],"content":[{"type":"reasoning_text","text":"Long."}]}"#);
+        let transcript = parse_transcript(&both);
+        assert!(matches!(&transcript.entries[0].blocks[..], [Block::Thinking { text }] if text == "Short."));
     }
 
     /// Long instructions in the first line push the first prompt past the usual head: the
@@ -455,6 +533,25 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].first_prompt.as_deref(), Some("Add a health endpoint"));
         assert_eq!(sessions[0].cwd.as_deref(), Some("/work/api"));
+    }
+
+    /// A session begun with a picture and no text has no prompt to name it by, but it shows.
+    #[test]
+    fn a_session_started_by_a_picture_alone_shows() {
+        let dir = TempDir::new("codex_scan_picture");
+        let day = dir.path().join(".codex/sessions/2026/10/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = ROLLOUT.replacen(
+            r#"[{"type":"input_text","text":"Add a health endpoint"}]"#,
+            r#"[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]"#,
+            1,
+        );
+        assert_ne!(rollout, ROLLOUT);
+        std::fs::write(day.join("rollout-2026-10-01T09-00-00-0199aaaa-bbbb-cccc-dddd-eeeeffff0000.jsonl"), rollout).unwrap();
+        let sessions = CodexSource.scan(&LocalEnvironment::with_home(dir.path()), &(), dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].first_prompt.is_none());
+        assert!(sessions[0].first_attachment);
     }
 
     /// A file that does not read leaves the others in the scan.

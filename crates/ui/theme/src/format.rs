@@ -70,6 +70,8 @@ impl ThemeFile {
     /// Reads the text of a file. The colours are checked here, the names of the tokens
     /// when the file is resolved against its parent.
     pub fn parse(text: &str) -> Result<Self, ThemeError> {
+        // An editor on Windows may save the file with a byte order mark.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let file: Self = serde_json::from_str(text)
             .map_err(|error| ThemeError::new(format!("not a theme file: {error}")))?;
         file.validate()?;
@@ -189,6 +191,12 @@ mod tests {
             error.message.contains("missing") && error.message.contains("main_bg"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_json_is_read() {
+        let text = "\u{feff}{\"name\": \"A\", \"dark\": true, \"parent\": \"dark\"}";
+        assert!(ThemeFile::parse(text).is_ok());
     }
 
     #[test]

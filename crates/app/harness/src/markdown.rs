@@ -42,6 +42,12 @@ pub fn opens_in_browser(url: &str) -> bool {
 /// (`Cargo.toml`). Code, commands and sentences are not: they hold brackets, quotes,
 /// operators, or spaces outside an absolute path.
 pub fn looks_like_path(text: &str) -> bool {
+    looks_like_path_with(text, false)
+}
+
+/// [`looks_like_path`], with spaces allowed: the destination of a link is written out on
+/// purpose, so a relative path there may hold them.
+fn looks_like_path_with(text: &str, spaces: bool) -> bool {
     let text = text.trim();
     if text.len() < 2 || text.len() > 400 || text.contains("://") || text.starts_with('-') || text.ends_with('.') {
         return false;
@@ -52,7 +58,7 @@ pub fn looks_like_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
     let absolute = drive || text.starts_with("~/") || text.starts_with("~\\") || text.starts_with("\\\\");
-    if text.contains(' ') && !absolute {
+    if text.contains(' ') && !absolute && !spaces {
         return false;
     }
     let foldered = text.contains('/') || text.contains('\\');
@@ -85,6 +91,39 @@ pub fn without_line(path: &str) -> &str {
     path
 }
 
+/// The path a `file:` address names: `file:///home/u/a` is `/home/u/a`, and
+/// `file:///C:/a` the Windows drive path `C:/a`.
+fn file_url_path(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':';
+    Some(if drive { &rest[1..] } else { rest })
+}
+
+/// The text of a link destination with its `%XX` escapes decoded, as a path is written; a
+/// text whose escapes do not make UTF-8 stays as it is.
+fn percent_decoded(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |byte: u8| (byte as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
 impl Rich {
     /// The parts of the text that name a file or folder, with the path each names: code
     /// spans that read as a path, links to something other than a web page, and absolute
@@ -101,9 +140,13 @@ impl Rich {
             }
         }
         for (range, url) in &self.links {
-            let url = url.strip_prefix("file:///").or_else(|| url.strip_prefix("file://")).unwrap_or(url);
-            if fits(range) && !opens_in_browser(url) && looks_like_path(without_line(url)) {
-                found.push((range.clone(), without_line(url).to_owned()));
+            // A destination is written out on purpose: escapes and spaces are read back here
+            // where a bare path in a sentence would not be.
+            let decoded = percent_decoded(url);
+            let path = file_url_path(&decoded).unwrap_or(&decoded);
+            let path = without_line(path);
+            if fits(range) && !opens_in_browser(url) && looks_like_path_with(path, true) {
+                found.push((range.clone(), path.to_owned()));
             }
         }
         // Bare `C:\…` paths: up to the next space, without a closing sentence mark.
@@ -281,6 +324,16 @@ impl Builder {
 }
 
 pub fn parse(markdown: &str) -> Vec<MdBlock> {
+    parse_with(markdown, false)
+}
+
+/// A prompt the user typed: Markdown too, but each line break they made stays a line break,
+/// where Markdown would join the lines of a paragraph.
+pub fn parse_prompt(text: &str) -> Vec<MdBlock> {
+    parse_with(text, true)
+}
+
+fn parse_with(markdown: &str, keep_lines: bool) -> Vec<MdBlock> {
     let mut options = pulldown_cmark::Options::empty();
     options.insert(pulldown_cmark::Options::ENABLE_STRIKETHROUGH);
     options.insert(pulldown_cmark::Options::ENABLE_TABLES);
@@ -344,6 +397,12 @@ pub fn parse(markdown: &str) -> Vec<MdBlock> {
                     b.link_urls.push((b.text.len(), dest_url.to_string()));
                     b.start_inline(Inline::Link);
                 }
+                // A picture's address is kept like a link's: the window cannot fetch the
+                // picture, but its alt text opens it where it is (a browser or a file).
+                Tag::Image { dest_url, .. } => {
+                    b.link_urls.push((b.text.len(), dest_url.to_string()));
+                    b.start_inline(Inline::Link);
+                }
                 Tag::Table(aligns) => {
                     b.flush();
                     let aligns = aligns
@@ -385,6 +444,15 @@ pub fn parse(markdown: &str) -> Vec<MdBlock> {
                         b.links.push((start..b.text.len(), url));
                     }
                 }
+                TagEnd::Image => {
+                    b.end_inline(Inline::Link);
+                    // A picture inside a link (a badge) opens where the link goes.
+                    if let Some((start, url)) = b.link_urls.pop()
+                        && b.link_urls.is_empty()
+                    {
+                        b.links.push((start..b.text.len(), url));
+                    }
+                }
                 TagEnd::TableCell => {
                     let cell = b.rich();
                     b.row.push(cell);
@@ -408,7 +476,7 @@ pub fn parse(markdown: &str) -> Vec<MdBlock> {
                 b.text.push_str(&code);
                 b.spans.push((start..b.text.len(), Inline::Code));
             }
-            Event::SoftBreak => b.text.push(' '),
+            Event::SoftBreak => b.text.push(if keep_lines { '\n' } else { ' ' }),
             Event::HardBreak => b.text.push('\n'),
             Event::Rule => {
                 b.flush();
@@ -425,6 +493,16 @@ pub fn parse(markdown: &str) -> Vec<MdBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt keeps the lines it was typed in; an answer joins them as Markdown does.
+    #[test]
+    fn a_prompt_keeps_its_line_breaks() {
+        let text = "First line\nsecond line\n\nNew paragraph";
+        let MdBlock::Paragraph(rich) = &parse_prompt(text)[0] else { panic!("a paragraph") };
+        assert_eq!(rich.text, "First line\nsecond line");
+        let MdBlock::Paragraph(rich) = &parse(text)[0] else { panic!("a paragraph") };
+        assert_eq!(rich.text, "First line second line");
+    }
 
     #[test]
     fn paths_are_told_from_code_commands_and_choices() {
@@ -453,6 +531,37 @@ mod tests {
                 ("the notes".to_owned(), "notes/todo.md".to_owned()),
             ]
         );
+    }
+
+    /// A `file:` link names the path it points to, also on this computer of Unix folders:
+    /// the third slash of `file:///home/u/a` is the start of the path, not one to drop.
+    #[test]
+    fn a_file_link_names_an_absolute_path_on_every_system() {
+        let blocks = parse("See [the log](file:///home/me/log.txt) and [the app](file:///C:/Users/me/app.exe).");
+        let MdBlock::Paragraph(rich) = &blocks[0] else { panic!("a paragraph") };
+        let mut named: Vec<String> = rich.paths().into_iter().map(|(_, path)| path).collect();
+        named.sort();
+        assert_eq!(named, ["/home/me/log.txt", "C:/Users/me/app.exe"], "{named:?}");
+    }
+
+    /// A link to a file reads as the path it points to: a space in the destination and
+    /// `%XX` escapes (a `file:` address, another language) do not stop it.
+    #[test]
+    fn a_link_names_a_path_with_spaces_and_escapes() {
+        let blocks = parse(
+            "See [the notes](<notes/my first note.md>) and [the log](file:///C:/Users/me/My%20Files/log.txt), \
+             and [документ](file:///home/me/%D0%B4%D0%BE%D0%BA%D1%83%D0%BC%D0%B5%D0%BD%D1%82.txt).",
+        );
+        let MdBlock::Paragraph(rich) = &blocks[0] else { panic!("a paragraph") };
+        let mut named: Vec<String> = rich.paths().into_iter().map(|(_, path)| path).collect();
+        named.sort();
+        assert_eq!(
+            named,
+            ["/home/me/документ.txt", "C:/Users/me/My Files/log.txt", "notes/my first note.md"],
+            "{named:?}"
+        );
+        assert!(looks_like_path_with("notes/my first note.md", true));
+        assert!(!looks_like_path("notes/my first note.md"), "a bare path with spaces stays out");
     }
 
     #[test]
@@ -551,6 +660,19 @@ mod tests {
         // Only web addresses open.
         let rich = Rich { text: "x".into(), links: vec![(0..1, "file:///C:/Windows/notepad.exe".into())], ..Default::default() };
         assert_eq!(rich.link_at(0), None);
+    }
+
+    #[test]
+    fn pictures_keep_their_address() {
+        let blocks = parse("See ![a chart of sales](https://example.com/sales.png) and ![the notes](notes/today.md).");
+        let MdBlock::Paragraph(rich) = &blocks[0] else { panic!() };
+        assert_eq!(rich.text, "See a chart of sales and the notes.");
+        assert_eq!(rich.link_at(rich.text.find("a chart").unwrap()), Some("https://example.com/sales.png"), "the alt text opens the picture");
+        let paths: Vec<String> = rich.paths().into_iter().map(|(_, path)| path).collect();
+        assert_eq!(paths, ["notes/today.md"], "a local picture names its file");
+        let blocks = parse("[![build](https://example.com/badge.svg)](https://example.com/ci)");
+        let MdBlock::Paragraph(rich) = &blocks[0] else { panic!() };
+        assert_eq!(rich.link_at(0), Some("https://example.com/ci"), "a badge opens where its link goes");
     }
 
     #[test]

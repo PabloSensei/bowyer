@@ -233,8 +233,13 @@ impl Shell {
     /// it again brings them back.
     pub(super) fn remove_ssh(&mut self, host: &str, cx: &mut Context<Self>) {
         let id = model::EnvId::ssh(host);
-        // Its password leaves the system's store with it.
-        let _ = envs::secret::remove(host);
+        // Its password leaves the system's store with it; a locked keyring may ask to
+        // unlock, which must not hold the window.
+        let forgotten = host.to_owned();
+        cx.background_spawn(async move {
+            let _ = envs::secret::remove(&forgotten);
+        })
+        .detach();
         {
             let mut library = self.lib();
             let _ = library.remove_ssh_environment(host);

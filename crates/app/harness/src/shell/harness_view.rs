@@ -13,6 +13,7 @@ use ui_kit::prelude::*;
 use ui_kit::*;
 
 use super::new_session::HARNESSES;
+use super::settings_view::SettingsPage;
 use super::{Shell, now_ms};
 use crate::i18n::t;
 use crate::launch;
@@ -21,10 +22,28 @@ use crate::launch;
 const RECHECK_MS: i64 = 12 * 3600 * 1000;
 /// How soon a host that did not answer is asked again.
 const RETRY_MS: i64 = 60 * 1000;
+/// How soon npm is asked again after a look that reached nothing.
+const LATEST_RETRY_MS: i64 = 15 * 60 * 1000;
 /// How often an update's terminal is looked at, to know when it ended.
 const UPDATE_POLL: Duration = Duration::from_secs(2);
+/// How often a missing harness's program is looked for while the welcome or the Harnesses
+/// settings shows.
+const MISSING_POLL: Duration = Duration::from_secs(60);
 /// What starts a line of the host's answer, so nothing a login shell prints reads as one.
 const MARK: &str = "bowyer-harness";
+
+/// Whether the program of a harness has appeared in a folder of `path`, with the extensions
+/// Windows gives programs: no process is started.
+fn program_in_path(program: &str, path: &std::ffi::OsStr, windows: bool) -> bool {
+    let extensions: &[&str] = if windows { &[".exe", ".cmd", ".bat", ".ps1"] } else { &[""] };
+    std::env::split_paths(path).any(|dir| extensions.iter().any(|extension| dir.join(format!("{program}{extension}")).is_file()))
+}
+
+/// Whether the program of a harness is on the `PATH` of this computer now, or where its
+/// installer puts it and detection looks too (Pi and Antigravity install outside `PATH`).
+fn program_on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| program_in_path(program, &path, cfg!(windows))) || live::resolve_program(program).is_some()
+}
 
 /// The program of a harness.
 fn program(harness: &HarnessKind) -> String {
@@ -117,12 +136,16 @@ pub(super) struct HarnessVersions {
     /// The newest release of each npm package.
     latest: HashMap<&'static str, String>,
     latest_ms: i64,
+    /// Whether the last look at npm reached nothing (no network, say): tried again soon.
+    latest_failed: bool,
     fetching: bool,
     /// Harnesses whose update runs now.
     updating: HashSet<(EnvId, HarnessKind)>,
     /// A release an update ended without reaching (the installer's channel lags npm, say):
     /// no arrow for it again.
     unreachable: HashMap<(EnvId, HarnessKind), String>,
+    /// Whether a screen that lists the harnesses looks for an installed one right now.
+    watching_missing: bool,
 }
 
 impl HarnessVersions {
@@ -150,6 +173,12 @@ impl HarnessVersions {
 
     pub(super) fn is_updating(&self, env: &EnvId, harness: &HarnessKind) -> bool {
         self.updating.contains(&(env.clone(), harness.clone()))
+    }
+
+    /// Whether what npm said is fresh enough: a look that reached nothing is kept for much
+    /// less than a successful one.
+    fn latest_fresh(&self, now: i64) -> bool {
+        now - self.latest_ms < if self.latest_failed { LATEST_RETRY_MS } else { RECHECK_MS }
     }
 }
 
@@ -215,12 +244,74 @@ impl Shell {
         .detach();
     }
 
+    /// Whether a screen that lists the harnesses shows: the welcome or the Harnesses settings.
+    fn shows_harnesses(&self) -> bool {
+        self.settings == Some(SettingsPage::Harnesses) || self.shows_welcome()
+    }
+
+    /// Looks once a minute, while the welcome or the Harnesses settings shows, for the
+    /// program of a harness that was not found: one installed after the window opened is
+    /// asked for at once, without waiting for the twelve-hour check.
+    pub(super) fn watch_missing_harnesses(&mut self, cx: &mut Context<Self>) {
+        if self.harness_versions.watching_missing {
+            return;
+        }
+        let local = EnvId::local();
+        let missing = |this: &Self| {
+            this.harness_versions
+                .found(&local)
+                .is_some_and(|found| HARNESSES.iter().any(|harness| !found.contains_key(harness)))
+        };
+        if !missing(self) {
+            return;
+        }
+        self.harness_versions.watching_missing = true;
+        cx.spawn(async move |this, cx| {
+            let mut asked: HashSet<HarnessKind> = HashSet::new();
+            loop {
+                cx.background_executor().timer(MISSING_POLL).await;
+                // The harnesses still missing and not asked for yet, or `None` once the screen
+                // closed or nothing is missing.
+                let missing = this.update(cx, |this, _| {
+                    let missing: Vec<HarnessKind> = match this.harness_versions.found(&EnvId::local()) {
+                        Some(found) if this.shows_harnesses() => HARNESSES.iter().filter(|harness| !found.contains_key(*harness)).cloned().collect(),
+                        _ => Vec::new(),
+                    };
+                    if missing.is_empty() {
+                        this.harness_versions.watching_missing = false;
+                        return None;
+                    }
+                    // One whose file appeared but that detection still does not take is not
+                    // asked for again each minute.
+                    Some(missing.into_iter().filter(|harness| !asked.contains(harness)).collect::<Vec<_>>())
+                });
+                let Ok(Some(missing)) = missing else { break };
+                if missing.is_empty() {
+                    continue;
+                }
+                // The folders are looked at away from the window: one on a network drive is slow.
+                let appeared: Vec<HarnessKind> = cx
+                    .background_spawn(async move { missing.into_iter().filter(|harness| program_on_path(&program(harness))).collect() })
+                    .await;
+                if appeared.is_empty() {
+                    continue;
+                }
+                asked.extend(appeared);
+                // The normal detection asks every harness of this computer again.
+                if this.update(cx, |this, cx| this.want_versions(&EnvId::local(), true, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Asks npm for the newest releases of the packages of the harnesses found, at most
     /// twice a day and only while automatic update checks are on; `force` asks now.
     fn want_latest(&mut self, force: bool, cx: &mut Context<Self>) {
         let auto = self.lib().setting("update.auto").is_none_or(|value| value != "false");
         let versions = &mut self.harness_versions;
-        let fresh = now_ms() - versions.latest_ms < RECHECK_MS;
+        let fresh = versions.latest_fresh(now_ms());
         if versions.fetching || (!force && (!auto || fresh)) {
             return;
         }
@@ -239,14 +330,21 @@ impl Shell {
         });
         cx.spawn(async move |this, cx| {
             let latest = task.await;
+            let failed = latest.is_empty();
             this.update(cx, |this, cx| {
                 let versions = &mut this.harness_versions;
                 versions.fetching = false;
                 versions.latest_ms = now_ms();
+                versions.latest_failed = failed;
                 versions.latest.extend(latest);
                 cx.notify();
             })
             .ok();
+            if failed {
+                // A look that reached nothing is tried again soon, not in half a day.
+                cx.background_executor().timer(Duration::from_millis(LATEST_RETRY_MS as u64)).await;
+                this.update(cx, |this, cx| this.want_latest(false, cx)).ok();
+            }
         })
         .detach();
     }
@@ -369,7 +467,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the prelude of the UI brings an attribute `test` of its own.
-    use super::{HarnessVersions, harnesses_in, host_script, npm_package, parse_host, update_args};
+    use super::{HarnessVersions, LATEST_RETRY_MS, RECHECK_MS, harnesses_in, host_script, npm_package, parse_host, program_in_path, update_args};
     use model::{EnvId, HarnessKind};
 
     /// A host that does not answer is not taken for one without harnesses.
@@ -432,6 +530,34 @@ mod tests {
         assert_eq!(npm_package(&HarnessKind::DeepSeek, "1.0.0"), None);
         assert_eq!(update_args(&HarnessKind::OpenCode), Some(&["upgrade"][..]));
         assert_eq!(update_args(&HarnessKind::DeepSeek), None);
+    }
+
+    #[test]
+    fn a_failed_look_at_npm_is_retried_soon() {
+        let now = 10_000_000_000;
+        let mut versions = HarnessVersions::default();
+        assert!(!versions.latest_fresh(now), "nothing looked at yet");
+        versions.latest_ms = now;
+        assert!(versions.latest_fresh(now + RECHECK_MS - 1), "a good look lasts twelve hours");
+        assert!(!versions.latest_fresh(now + RECHECK_MS));
+        versions.latest_failed = true;
+        assert!(versions.latest_fresh(now + LATEST_RETRY_MS - 1), "a failed look is retried in a quarter of an hour");
+        assert!(!versions.latest_fresh(now + LATEST_RETRY_MS));
+    }
+
+    #[test]
+    fn a_missing_harness_is_looked_for_on_the_path() {
+        let dir = std::env::temp_dir().join(format!("bowyer-harness-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::ffi::OsString::from(dir.as_os_str());
+        assert!(!program_in_path("claude", &path, true));
+        std::fs::write(dir.join("claude.cmd"), "").unwrap();
+        assert!(program_in_path("claude", &path, true), "a Windows shim is the program");
+        assert!(!program_in_path("claude", &path, false));
+        std::fs::write(dir.join("claude"), "").unwrap();
+        assert!(program_in_path("claude", &path, false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

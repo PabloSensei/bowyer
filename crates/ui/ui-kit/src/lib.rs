@@ -62,14 +62,48 @@ thread_local! {
 
 /// Shows a file in the file manager through the platform. The test platform has no file
 /// manager, so a test build records the call and starts nothing.
+///
+/// On Windows GPUI's own reveal goes through `SHOpenFolderAndSelectItems` on a background
+/// thread that never initialized COM, so it fails, and the shell's parser refuses a path
+/// with forward slashes (`cwd.join("docs/a.md")`). Explorer's `/select,` does the same job
+/// without either trap.
 pub fn reveal_path(cx: &App, path: &std::path::Path) {
+    let path = native_path(path);
     #[cfg(any(test, feature = "test-support"))]
     {
-        REVEALED.with(|paths| paths.borrow_mut().push(path.to_path_buf()));
+        REVEALED.with(|paths| paths.borrow_mut().push(path));
         let _ = cx;
     }
-    #[cfg(not(any(test, feature = "test-support")))]
-    cx.reveal_path(path);
+    #[cfg(all(windows, not(any(test, feature = "test-support"))))]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = cx;
+        // Explorer exits with 1 even when it did select the file, so it is not waited for;
+        // a window that does not come up is all a failed start could report.
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(explorer_select_arg(&path))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(all(not(windows), not(any(test, feature = "test-support"))))]
+    cx.reveal_path(&path);
+}
+
+/// The path with the platform's own separators: on Windows `/` becomes `\`, which the shell
+/// needs; elsewhere the path is left as it is.
+pub fn native_path(path: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        std::path::PathBuf::from(path.to_string_lossy().replace('/', "\\"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Explorer's argument that opens a file's folder with the file selected. Explorer reads
+/// its own command line, so the path is quoted after the comma rather than as a whole.
+pub fn explorer_select_arg(path: &std::path::Path) -> String {
+    format!("/select,\"{}\"", path.display())
 }
 
 /// The paths a test build was asked to reveal, oldest first.
@@ -82,4 +116,29 @@ pub fn revealed_paths() -> Vec<std::path::PathBuf> {
 #[cfg(any(test, feature = "test-support"))]
 pub fn clear_revealed_paths() {
     REVEALED.with(|paths| paths.borrow_mut().clear());
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::{explorer_select_arg, native_path};
+    use std::path::Path;
+
+    #[test]
+    fn a_path_joined_with_forward_slashes_gets_the_platform_separators() {
+        let joined = Path::new(r"C:\work\project").join("docs/media/post.html");
+        let native = native_path(&joined);
+        if cfg!(windows) {
+            assert_eq!(native, Path::new(r"C:\work\project\docs\media\post.html"));
+        } else {
+            assert_eq!(native, joined);
+        }
+    }
+
+    #[test]
+    fn explorer_selects_a_path_quoted_after_the_comma() {
+        assert_eq!(
+            explorer_select_arg(Path::new(r"C:\My Files\target\release\app.exe")),
+            r#"/select,"C:\My Files\target\release\app.exe""#
+        );
+    }
 }

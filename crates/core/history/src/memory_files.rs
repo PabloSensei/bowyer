@@ -28,11 +28,13 @@ fn folders_up(cwd: &str) -> Vec<String> {
 }
 
 /// The files `harness` loads for a session in `cwd`, as paths of the machine the session
-/// is on (`home` is its home folder). Files that do not exist are fine: they are skipped.
-pub fn memory_file_paths(harness: &HarnessKind, cwd: &str, home: &str, session_path: &str) -> Vec<String> {
+/// is on (`home` is its home folder, `claude` the config folder of Claude Code there).
+/// Files that do not exist are fine: they are skipped.
+pub fn memory_file_paths(harness: &HarnessKind, cwd: &str, home: &str, claude: &str, session_path: &str) -> Vec<String> {
     let home = home.replace('\\', "/").trim_end_matches('/').to_owned();
+    let claude = claude.replace('\\', "/").trim_end_matches('/').to_owned();
     let (names, global): (&[&str], Vec<String>) = match harness {
-        HarnessKind::Claude => (&["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"], vec![format!("{home}/.claude/CLAUDE.md")]),
+        HarnessKind::Claude => (&["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"], vec![format!("{claude}/CLAUDE.md")]),
         HarnessKind::Codex => (&["AGENTS.md"], vec![format!("{home}/.codex/AGENTS.md")]),
         HarnessKind::OpenCode => (&["AGENTS.md"], vec![format!("{home}/.config/opencode/AGENTS.md")]),
         // Pi also takes `CLAUDE.md` where a folder has no `AGENTS.md`; most have one of them.
@@ -59,7 +61,8 @@ pub fn memory_file_paths(harness: &HarnessKind, cwd: &str, home: &str, session_p
 pub fn memory_tokens(env: &dyn Environment, summary: &SessionSummary) -> u64 {
     let Some(cwd) = summary.cwd.as_deref() else { return 0 };
     let Ok(home) = env.home() else { return 0 };
-    let paths = memory_file_paths(&summary.key.harness, cwd, &home, &summary.source.path);
+    let claude = crate::claude::claude_config_dir(env, &home);
+    let paths = memory_file_paths(&summary.key.harness, cwd, &home, &claude, &summary.source.path);
     if paths.is_empty() {
         return 0;
     }
@@ -87,15 +90,15 @@ mod tests {
 
     #[test]
     fn claude_reads_its_files_up_the_tree_and_its_automatic_memory() {
-        let paths = memory_file_paths(&HarnessKind::Claude, "/home/u/app", "/home/u", "/home/u/.claude/projects/-home-u-app/s1.jsonl");
+        let paths = memory_file_paths(&HarnessKind::Claude, "/home/u/app", "/home/u", "/home/u/.claude", "/home/u/.claude/projects/-home-u-app/s1.jsonl");
         assert_eq!(paths[0], "/home/u/.claude/CLAUDE.md");
         assert!(paths.contains(&"/home/u/app/CLAUDE.md".to_owned()));
         assert!(paths.contains(&"/home/u/app/.claude/CLAUDE.md".to_owned()));
         assert!(paths.contains(&"/home/CLAUDE.md".to_owned()));
         assert_eq!(paths.last().unwrap(), "/home/u/.claude/projects/-home-u-app/memory/MEMORY.md");
-        let codex = memory_file_paths(&HarnessKind::Codex, "/home/u/app", "/home/u", "");
+        let codex = memory_file_paths(&HarnessKind::Codex, "/home/u/app", "/home/u", "/home/u/.claude", "");
         assert_eq!(codex, vec!["/home/u/.codex/AGENTS.md", "/home/u/app/AGENTS.md", "/home/u/AGENTS.md", "/home/AGENTS.md"]);
-        assert!(memory_file_paths(&HarnessKind::DeepSeek, "/home/u/app", "/home/u", "").is_empty());
+        assert!(memory_file_paths(&HarnessKind::DeepSeek, "/home/u/app", "/home/u", "/home/u/.claude", "").is_empty());
     }
 
     #[test]
@@ -109,6 +112,7 @@ mod tests {
             key: model::SessionKey { env: env.id(), harness: HarnessKind::Claude, id: "s".into() },
             title: String::new(),
             first_prompt: None,
+            first_attachment: false,
             cwd: Some(format!("{root}/app")),
             git_branch: None,
             model: None,

@@ -57,6 +57,11 @@ const ROW: f32 = 26.;
 const SQUARE: f32 = 120.;
 const HUE_BAR: f32 = 14.;
 
+/// The id the settings save a theme file under: its name without `.theme.json` or `.json`.
+fn saved_id(path: &std::path::Path) -> String {
+    theme::theme_id(path).unwrap_or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
 fn hsla(color: Color) -> Hsla {
     let Color { r, g, b, a } = color;
     Rgba { r, g, b, a }.into()
@@ -311,7 +316,7 @@ impl Shell {
             let id = free_id(&folder, &theme::slug(&file.name), |id| self.catalog.library().get(id).is_some());
             folder.join(format!("{id}.json"))
         });
-        let id = target.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = saved_id(&target);
         if let Err(error) = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&target, file.to_json())) {
             self.status = Some(format!("{}: {error}", t("theme.save_failed")));
             cx.notify();
@@ -509,5 +514,19 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::saved_id;
+    use std::path::Path;
+
+    /// A theme file named with the library's `.theme.json` suffix keeps the id it is
+    /// listed under, so saving it does not turn the window to the fallback theme.
+    #[test]
+    fn a_saved_theme_keeps_the_id_it_is_listed_under() {
+        assert_eq!(saved_id(Path::new("themes/dusk.theme.json")), "dusk");
+        assert_eq!(saved_id(Path::new("themes/dusk.json")), "dusk");
     }
 }

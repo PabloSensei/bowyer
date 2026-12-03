@@ -11,25 +11,56 @@ use sha2::{Digest, Sha256};
 use crate::trash::TRASH_DIR;
 
 /// A file of a turn with its three texts: before the turn, after it, and now. `None` is a
-/// file that is not there.
+/// file that is not there. A file above [`MAX_TURN_FILE_BYTES`] is not read: `too_large`
+/// says so, and the texts are `None`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurnFileState {
     pub path: String,
     pub before: Option<Vec<u8>>,
     pub after: Option<Vec<u8>>,
     pub current: Option<Vec<u8>>,
+    pub too_large: bool,
 }
 
 impl TurnFileState {
     /// Nothing changed the file since the turn: undoing the turn loses nothing done later.
+    /// A file too large to read cannot be compared, so it is not untouched.
     pub fn untouched(&self) -> bool {
-        self.current == self.after
+        !self.too_large && self.current == self.after
     }
 
     /// The file is as it was before the turn: undone already, or never changed.
     pub fn as_before(&self) -> bool {
-        self.current == self.before
+        !self.too_large && self.current == self.before
     }
+}
+
+/// A file above this size is not read for the diff of a turn: a turn that touched a huge
+/// file would load it whole (three times, before, after and now). The turn view shows that
+/// the file changed without a diff.
+pub const MAX_TURN_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Whether the file, or a copy of it, is above the diff limit.
+fn above_limit(env: &dyn Environment, dir: &str, path: &str, before: &Option<String>, after: &TurnAfter) -> io::Result<bool> {
+    let large = |path: &str| match env.stat(path) {
+        Ok(meta) => Ok(meta.size > MAX_TURN_FILE_BYTES),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    if large(path)? {
+        return Ok(true);
+    }
+    if let Some(name) = before
+        && large(&env.join(dir, name))?
+    {
+        return Ok(true);
+    }
+    if let TurnAfter::Backup(Some(name)) = after
+        && large(&env.join(dir, name))?
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// The folder of a session's file history, beside the `projects` folder its transcript is
@@ -80,20 +111,30 @@ fn backup(env: &dyn Environment, dir: &str, name: &Option<String>) -> io::Result
     }
 }
 
-/// The texts of a turn's files. A backup that is gone fails the file.
+/// The texts of a turn's files, for showing them: a file above [`MAX_TURN_FILE_BYTES`] is not
+/// read. A backup that is gone fails the file.
 pub fn read_turn(env: &dyn Environment, dir: &str, files: &[TurnFile]) -> Vec<(String, io::Result<TurnFileState>)> {
+    read_turn_within(env, dir, files, true)
+}
+
+/// The texts of a turn's files, above the diff limit too when `limited` is false.
+fn read_turn_within(env: &dyn Environment, dir: &str, files: &[TurnFile], limited: bool) -> Vec<(String, io::Result<TurnFileState>)> {
     files
         .iter()
         .map(|file| {
             let state = (|| {
+                let before_name = backup_before(env, dir, &file.before)?;
+                if limited && above_limit(env, dir, &file.path, &before_name, &file.after)? {
+                    return Ok(TurnFileState { path: file.path.clone(), before: None, after: None, current: None, too_large: true });
+                }
                 let current = read_if_there(env, &file.path)?;
                 let after = match &file.after {
                     TurnAfter::Backup(name) => backup(env, dir, name)?,
                     TurnAfter::Current => current.clone(),
                     TurnAfter::Unknown => return Err(io::Error::new(io::ErrorKind::NotFound, "no copy of the file after the turn")),
                 };
-                let before = backup(env, dir, &backup_before(env, dir, &file.before)?)?;
-                Ok(TurnFileState { path: file.path.clone(), before, after, current })
+                let before = backup(env, dir, &before_name)?;
+                Ok(TurnFileState { path: file.path.clone(), before, after, current, too_large: false })
             })();
             (file.path.clone(), state)
         })
@@ -105,7 +146,8 @@ pub fn read_turn(env: &dyn Environment, dir: &str, files: &[TurnFile]) -> Vec<(S
 /// `~/.bowyer-trash/revert/`, with `paths.txt` naming where each came from; the folder is
 /// returned. Nothing is touched when a file changed after the turn or a backup is gone.
 pub fn undo_turn(env: &dyn Environment, dir: &str, files: &[TurnFile]) -> io::Result<String> {
-    for (path, state) in read_turn(env, dir, files) {
+    // Undo is asked for by the user, so a large file is read whole to check it.
+    for (path, state) in read_turn_within(env, dir, files, false) {
         let state = state?;
         if !state.untouched() {
             return Err(io::Error::other(format!("{path} changed after the turn")));
@@ -192,6 +234,31 @@ mod tests {
         assert!(read_turn(&env, &dir, &[unknown])[0].1.is_err());
     }
 
+    /// A file above the diff limit is not read at all: the turn view learns that it changed
+    /// without loading it, and a small file beside it still gets its texts.
+    #[test]
+    fn a_huge_file_changes_without_a_diff() {
+        let home = TempDir::new("turn-large");
+        let env = LocalEnvironment::with_home(home.path());
+        let dir = home.path().to_string_lossy().into_owned();
+        let big = home.path().join("big.bin");
+        std::fs::write(&big, vec![b'x'; MAX_TURN_FILE_BYTES as usize + 1]).unwrap();
+        let small = home.path().join("small.rs");
+        std::fs::write(&small, "new\n").unwrap();
+        let files = vec![
+            TurnFile { path: big.to_string_lossy().into_owned(), before: TurnBefore::Backup(None), after: TurnAfter::Current },
+            TurnFile { path: small.to_string_lossy().into_owned(), before: TurnBefore::Backup(None), after: TurnAfter::Current },
+        ];
+        let states = read_turn(&env, &dir, &files);
+        let large = states[0].1.as_ref().unwrap();
+        assert!(large.too_large);
+        assert_eq!((large.before.as_ref(), large.after.as_ref(), large.current.as_ref()), (None, None, None));
+        assert!(!large.untouched() && !large.as_before());
+        let small = states[1].1.as_ref().unwrap();
+        assert!(!small.too_large);
+        assert_eq!(small.current.as_deref(), Some(&b"new\n"[..]));
+    }
+
     /// The same undoing on a real host, with its own shell: an edited file gets its backup
     /// back, a file the turn made goes, and what both were is kept in the host's trash.
     /// `BOWYER_SSH_HOST=user@host BOWYER_SSH_KEY=key cargo test -p history -- --ignored undone_on`.
@@ -275,5 +342,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(kept.join("0-a.rs")).unwrap(), "new\n");
         assert_eq!(std::fs::read_to_string(kept.join("1-new.md")).unwrap(), "hello\n");
         assert!(std::fs::read_to_string(kept.join("paths.txt")).unwrap().contains("1-new.md\t"));
+    }
+
+    /// A file above the diff limit is not shown, but undo, asked for by the user, still
+    /// reads it whole and puts it back.
+    #[test]
+    fn a_huge_file_is_still_undone() {
+        let home = TempDir::new("turn-undo-large");
+        let env = LocalEnvironment::with_home(home.path());
+        let history = home.path().join("history");
+        std::fs::create_dir_all(&history).unwrap();
+        let old = vec![b'o'; MAX_TURN_FILE_BYTES as usize + 1];
+        std::fs::write(history.join("h@v1"), &old).unwrap();
+        let big = home.path().join("big.bin");
+        std::fs::write(&big, b"new
+").unwrap();
+        let files = vec![TurnFile { path: big.to_string_lossy().into_owned(), before: TurnBefore::Backup(Some("h@v1".into())), after: TurnAfter::Current }];
+        let dir = history.to_string_lossy().into_owned();
+        assert!(read_turn(&env, &dir, &files)[0].1.as_ref().unwrap().too_large);
+        undo_turn(&env, &dir, &files).unwrap();
+        assert_eq!(std::fs::read(&big).unwrap(), old);
     }
 }

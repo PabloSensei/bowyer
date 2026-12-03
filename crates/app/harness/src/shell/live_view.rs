@@ -10,7 +10,7 @@ use model::{EnvId, HarnessKind, SessionKey, SessionSummary, SourceStamp, TaskRun
 use ui_kit::prelude::*;
 use ui_kit::*;
 
-use super::{LiveRun, OpenSession, Shell, can_continue, chip, composer, critter, effort_presets, harness_color, ide_only, model_presets, now_ms};
+use super::{LiveRun, OpenSession, Shell, can_continue, chip, composer, critter, effort_presets, harness_color, ide_only, model_presets, now_ms, session_title};
 use crate::display;
 use crate::i18n::t;
 
@@ -34,6 +34,13 @@ fn choice_setting(kind: &str, key: &SessionKey) -> String {
 fn sets_default(harness: &HarnessKind, model: Option<&str>) -> bool {
     // A harness that lists its own models takes any of them for its new sessions.
     model_presets(harness).contains(&model) || Shell::lists_models(harness)
+}
+
+/// Whether `/model` with no argument opens the harness's own list instead of cycling the
+/// presets: a harness that lists its models takes any of them, and a cycle would replace
+/// the one picked from its list.
+pub(super) fn opens_model_list(harness: &HarnessKind) -> bool {
+    Shell::lists_models(harness)
 }
 
 /// The model a session's history names, as its next turn asks for it: the preset it is
@@ -79,6 +86,9 @@ fn queued_spec(mut spec: TurnSpec, model: Option<String>, effort: Option<String>
         spec.effort = (!effort.is_empty()).then_some(effort);
     }
     spec.permission = permission;
+    // The turn before may have begun a branch, a new session of its own: this one goes on in
+    // the session that branch became, not forked again from the line it started at.
+    spec.fork_at = None;
     spec
 }
 
@@ -93,6 +103,35 @@ fn join_queued(queued: Vec<super::Queued>) -> (String, Vec<composer::Attached>) 
         files.extend(item.attached);
     }
     (texts.join("\n\n"), files)
+}
+
+/// Whether the composer still holds the prompt a turn took from it, with nothing typed
+/// since: only then does the turn clear it. A turn that starts after a wait (files going up
+/// to a host, the memory's config placed there) leaves what the user typed meanwhile.
+fn composer_holds(composer: &str, sent: &str) -> bool {
+    composer.trim() == sent.trim()
+}
+
+/// A prompt whose turn could not start, put back before what was typed after it.
+fn with_restored_prompt(sent: &str, typed: &str) -> String {
+    let typed = typed.trim();
+    if typed.is_empty() { sent.to_owned() } else { format!("{sent}\n\n{typed}") }
+}
+
+/// What a finished turn keeps as its error: none when it succeeded or the user stopped it,
+/// else what the harness said or what it wrote to stderr.
+fn finished_error(ok: bool, stopped: bool, error: Option<String>, stderr: &str) -> Option<String> {
+    if ok || stopped {
+        return None;
+    }
+    error.or_else(|| Some(stderr.to_owned()))
+}
+
+/// Whether the prompts queued during a finished turn go on as the next turn: only after one
+/// that succeeded by itself in a named session. A turn the user stopped gives them back to
+/// the composer, even when its harness still managed to end cleanly.
+fn queue_goes_on(ok: bool, stopped: bool, queued: bool, named: bool) -> bool {
+    ok && !stopped && queued && named
 }
 
 fn foreign_model(harness: &HarnessKind, model: &str) -> bool {
@@ -449,6 +488,7 @@ impl Shell {
             key: SessionKey { env, harness, id: String::new() },
             title: t("new_session").to_owned(),
             first_prompt: None,
+            first_attachment: false,
             cwd,
             git_branch: None,
             model: None,
@@ -594,11 +634,17 @@ impl Shell {
 
     /// Compacts the open session. A Claude session runs `/compact` as a turn here, so the
     /// summary shows in the conversation; other harnesses get a terminal with their own
-    /// command. The typed draft and the attachments stay.
+    /// command. The typed draft and the attachments stay. A draft of the harness has no
+    /// history yet, so there is nothing to compact.
     pub(super) fn compact(&mut self, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
         let summary = open.summary.clone();
-        if summary.key.harness != HarnessKind::Claude || summary.key.id.is_empty() {
+        if summary.key.id.is_empty() {
+            self.status = Some(t("compact.nothing").to_owned());
+            cx.notify();
+            return;
+        }
+        if summary.key.harness != HarnessKind::Claude {
             if let Some(env) = self.env_for(&summary.key.env) {
                 let result = crate::launch::compact_in_terminal(&*env, &summary);
                 self.report(result, cx);
@@ -783,6 +829,9 @@ impl Shell {
                     Some(live::McpConfig::Text(text)) => Some(text.clone()),
                     _ => None,
                 };
+                // A prompt of the queue was taken from it before: an upload that fails puts it
+                // back where it was typed, with its files.
+                let sent = spec.prompt.clone();
                 let task = cx.background_spawn(async move {
                     let mut out = Vec::new();
                     for a in attached {
@@ -810,11 +859,9 @@ impl Shell {
                                 this.start_turn_from(key, spec, backup, from_composer, base, cx)
                             }
                             Err(error) => {
-                                if this.open.as_ref().is_some_and(|open| parked(&open.summary) == slot) {
-                                    this.attachments.splice(0..0, backup);
-                                } else {
-                                    this.drafts.entry(slot).or_insert_with(|| (TextField::from_text(""), Vec::new())).1.splice(0..0, backup);
-                                }
+                                let queued = !from_composer && !this.keep.compacting.contains(&key);
+                                this.keep.start_failed(&key);
+                                this.restore_unsent(&slot, queued, &sent, backup);
                                 this.status = Some(format!("{}: {error}", t("error")));
                                 cx.notify();
                             }
@@ -835,6 +882,28 @@ impl Shell {
                     .collect();
                 self.start_turn_from(key, spec, backup, from_composer, base, cx);
             }
+        }
+    }
+
+    /// Puts a prompt whose turn could not start back where it was typed: the composer of the
+    /// open session, or the draft of the session `slot` belongs to. Only the text of a
+    /// `queued` prompt goes back: one sent from the composer is still there, and a compaction
+    /// the window ran by itself was typed by nobody.
+    fn restore_unsent(&mut self, slot: &SessionKey, queued: bool, sent: &str, attached: Vec<composer::Attached>) {
+        let here = self.open.as_ref().is_some_and(|open| parked(&open.summary) == *slot);
+        let text = (queued && !sent.trim().is_empty()).then_some(sent);
+        if here {
+            if let Some(sent) = text {
+                self.composer = TextField::from_text(&with_restored_prompt(sent, &self.composer.text));
+                self.completion = None;
+            }
+            self.attachments.splice(0..0, attached);
+        } else if text.is_some() || !attached.is_empty() {
+            let draft = self.drafts.entry(slot.clone()).or_insert_with(|| (TextField::from_text(""), Vec::new()));
+            if let Some(sent) = text {
+                draft.0 = TextField::from_text(&with_restored_prompt(sent, &draft.0.text));
+            }
+            draft.1.splice(0..0, attached);
         }
     }
 
@@ -1147,14 +1216,16 @@ impl Shell {
         }
         let choice = (spec.model.clone(), spec.effort.clone());
         let template = spec.clone();
+        // What the composer held: a turn that starts after a wait clears only this, not what
+        // was typed meanwhile (nor the draft `/compact` put back around a send).
+        let sent = spec.prompt.clone();
+        let started_ms = now_ms();
         let turn = match live::start(spec) {
             Ok(turn) => turn,
             Err(error) => {
-                if here {
-                    self.attachments.splice(0..0, attached);
-                } else if let Some((_, kept)) = self.drafts.get_mut(&slot) {
-                    kept.splice(0..0, attached);
-                }
+                let queued = !from_composer && !self.keep.compacting.contains(&key);
+                self.keep.start_failed(&key);
+                self.restore_unsent(&slot, queued, &sent, attached);
                 self.status = Some(format!("{}: {error}", t("error")));
                 cx.notify();
                 return;
@@ -1165,7 +1236,7 @@ impl Shell {
         // Unknown when the turn began in a session the user had left.
         let mut base_items = usize::MAX;
         if here {
-            if from_composer {
+            if from_composer && composer_holds(&self.composer.text, &sent) {
                 self.composer = TextField::from_text("");
                 self.completion = None;
             }
@@ -1175,7 +1246,7 @@ impl Shell {
                 // A sent message shows its answer: the view goes to the end and follows it.
                 open.list.scroll_to_end();
             }
-        } else if from_composer {
+        } else if from_composer && self.drafts.get(&slot).is_some_and(|(draft, _)| composer_holds(&draft.text, &sent)) {
             self.drafts.remove(&slot);
         }
         if !key.id.is_empty() {
@@ -1194,6 +1265,7 @@ impl Shell {
             items: Arc::new(Vec::new()),
             turn: None,
             started: std::time::Instant::now(),
+            started_ms,
             asks: Vec::new(),
             resting: false,
             background: Vec::new(),
@@ -1205,6 +1277,8 @@ impl Shell {
             typing: None,
             answer_focus: cx.focus_handle(),
             finished: false,
+            stopped: false,
+            history_waits: 0,
             error: None,
             stderr: String::new(),
             retry: None,
@@ -1553,10 +1627,12 @@ impl Shell {
         {
             let live = &mut self.runs[ix];
             live.asks.clear();
+            // The process dies with an error of its own: the turn is stopped all the same.
+            live.stopped = true;
             let stop = live.stop.clone();
             // Over SSH the stop is a round trip to the host: off the window thread.
             cx.background_spawn(async move { stop.stop() }).detach();
-            self.status = Some(t("live.stopped").to_owned());
+            self.status = Some(t("live.stopping").to_owned());
             cx.notify();
         }
     }
@@ -1631,11 +1707,12 @@ impl Shell {
                 self.call_attention(Some(key), super::Call::Asks);
             }
             LiveEvent::Finished { ok, error } => {
+                let stopped = live.stopped;
                 live.finished = true;
                 live.retry = None;
                 // Questions left open are cancelled with their senders.
                 live.asks.clear();
-                live.error = if ok { None } else { error.or_else(|| Some(live.stderr.clone())) };
+                live.error = finished_error(ok, stopped, error, &live.stderr);
                 let seconds = live.started.elapsed().as_secs_f32();
                 let key = live.key.clone();
                 // A turn that left a failed one out has done it: the ones after go on as usual.
@@ -1647,7 +1724,7 @@ impl Shell {
                 let auto = self.keep.compacting.remove(&key);
                 let mut queued = std::mem::take(&mut live.said);
                 queued.append(&mut live.queued);
-                let follow = (ok && !queued.is_empty() && !key.id.is_empty()).then(|| live.spec.clone());
+                let follow = queue_goes_on(ok, stopped, !queued.is_empty(), !key.id.is_empty()).then(|| live.spec.clone());
                 // The turn after follows the history and this turn's items.
                 let base = self.open.as_ref().filter(|_| shown).map(|open| open.items.len() + self.runs[ix].items.len());
                 if follow.is_none() && !queued.is_empty() {
@@ -1668,9 +1745,13 @@ impl Shell {
                 }
                 let live = &mut self.runs[ix];
                 if shown {
-                    self.status = Some(match &live.error {
-                        None => format!("{} · {seconds:.1}s", t("live.done")),
-                        Some(error) => format!("{}: {}", t("error"), model::shorten(error, 300)),
+                    self.status = Some(if stopped {
+                        t("live.stopped").to_owned()
+                    } else {
+                        match &live.error {
+                            None => format!("{} · {seconds:.1}s", t("live.done")),
+                            Some(error) => format!("{}: {}", t("error"), model::shorten(error, 300)),
+                        }
                     });
                     // The harness wrote the turn into its own history: read it back from
                     // there, and open the session once the scan has it.
@@ -1690,19 +1771,26 @@ impl Shell {
                     self.send_queued(spec, key, queued, base, cx);
                 } else if auto {
                     if ok {
-                        let title = self.summaries.iter().find(|s| s.key == key).map_or_else(|| key.id.clone(), |s| s.display_title());
+                        let title = self.summaries.iter().find(|s| s.key == key).map_or_else(|| key.id.clone(), |s| session_title(s));
                         self.status = Some(t("autocompact.done").replace("{title}", &title));
                     }
                 } else {
                     // A turn of the window ended: call the user back if they went elsewhere.
-                    let key = (!key.id.is_empty()).then_some(key);
-                    self.call_attention(key, if ok { super::Call::Done } else { super::Call::Failed });
+                    // One the user stopped needs no call: they are the ones who stopped it.
+                    if !stopped {
+                        let key = (!key.id.is_empty()).then_some(key);
+                        self.call_attention(key, if ok { super::Call::Done } else { super::Call::Failed });
+                    }
                 }
                 if let Some((key, spec, turn)) = plan {
                     self.plan_auto_compact(&key, &spec, turn.as_ref(), cx);
                 }
                 if self.right_tab == super::files_view::RightTab::Changes {
                     self.refresh_changes(cx);
+                }
+                // The turn may have written files: the Files tab reads its folders again.
+                if shown {
+                    self.files_changed();
                 }
                 if let Some(key) = forget {
                     self.forget_drop(&key);
@@ -2187,7 +2275,7 @@ pub(super) fn option_label(kind: &str, name: &str, question: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{draft_slot, foreign_model, history_model, live_position, parked, queued_spec, sets_default};
+    use super::{composer_holds, draft_slot, finished_error, foreign_model, history_model, live_position, opens_model_list, parked, queue_goes_on, queued_spec, sets_default, with_restored_prompt};
     use live::{Permission, TurnSpec};
     use model::{EnvId, HarnessKind, SessionKey};
 
@@ -2200,6 +2288,7 @@ mod tests {
             key: key(id),
             title: String::new(),
             first_prompt: None,
+            first_attachment: false,
             cwd: Some(cwd.into()),
             git_branch: None,
             model: None,
@@ -2218,6 +2307,18 @@ mod tests {
         let preset = super::model_presets(&HarnessKind::Claude).iter().flatten().next().copied().expect("a preset");
         assert!(sets_default(&HarnessKind::Claude, Some(preset)));
         assert!(!sets_default(&HarnessKind::Claude, Some("claude-sonnet-4-5-20250929")));
+    }
+
+    /// `/model` without a name opens the list of the harness's models where there is one:
+    /// cycling its two presets would replace the model picked from that list.
+    #[test]
+    fn the_model_command_opens_the_list_of_a_harness_that_has_one() {
+        for harness in [HarnessKind::OpenCode, HarnessKind::Antigravity, HarnessKind::Pi] {
+            assert!(opens_model_list(&harness), "{harness:?} lists its models");
+        }
+        for harness in [HarnessKind::Claude, HarnessKind::Codex] {
+            assert!(!opens_model_list(&harness), "{harness:?} cycles its presets");
+        }
     }
 
     /// Drafts of one environment and harness share a key; what is typed in one, and its
@@ -2270,6 +2371,77 @@ mod tests {
         assert_eq!(next.permission, Permission::Bypass);
         let same = queued_spec(spec, None, None, Permission::Settings);
         assert_eq!((same.model.as_deref(), same.effort.as_deref()), (Some("claude-opus-5-5"), Some("high")));
+    }
+
+    /// A prompt typed while a branched turn ran goes on in the session the branch became:
+    /// the line it was forked at belongs to the session before, and resuming there forks
+    /// again from a session that has no such line, so the prompt would fail.
+    #[test]
+    fn a_queued_prompt_after_a_branch_goes_on_in_the_new_session() {
+        let spec = TurnSpec {
+            harness: HarnessKind::Claude,
+            session: Some("branch-session".into()),
+            cwd: "/w".into(),
+            prompt: "first".into(),
+            model: None,
+            effort: None,
+            permission: Permission::Settings,
+            ssh: None,
+            attachments: Vec::new(),
+            ide: None,
+            drop_turn: None,
+            fork_at: Some("line-of-the-session-before".into()),
+            mcp_config: None,
+            chrome: false,
+            ping: false,
+        };
+        let next = queued_spec(spec, None, None, Permission::Settings);
+        assert_eq!(next.session.as_deref(), Some("branch-session"));
+        assert_eq!(next.fork_at, None, "not forked again");
+    }
+
+    /// A turn that starts after a wait (files going up to a host, the memory's config placed
+    /// there) clears the composer only while it still holds what was sent: what the user
+    /// typed meanwhile, and the draft `/compact` puts back around its own send, stay.
+    #[test]
+    fn only_the_sent_prompt_leaves_the_composer_when_a_turn_starts() {
+        assert!(composer_holds("say hi", "say hi"));
+        assert!(composer_holds("  say hi\n", "say hi"));
+        assert!(!composer_holds("say hi and more", "say hi"), "typed while it started");
+        assert!(!composer_holds("a draft of the next prompt", "/compact"), "the draft stays");
+        assert!(!composer_holds("", "say hi"), "cleared meanwhile: nothing to clear");
+    }
+
+    /// A prompt whose turn could not start goes back into the field before what was typed
+    /// after it, so neither is lost.
+    #[test]
+    fn an_unsent_prompt_comes_back_before_what_was_typed_after_it() {
+        assert_eq!(with_restored_prompt("queued prompt", ""), "queued prompt");
+        assert_eq!(with_restored_prompt("queued prompt", "  typed later\n"), "queued prompt\n\ntyped later");
+    }
+
+    /// A turn the user stopped ends with nothing to show in red, though its process was
+    /// killed and said so; a turn that failed by itself keeps its error.
+    #[test]
+    fn a_stopped_turn_keeps_no_error() {
+        let killed = Some("the harness exited with code 1".to_owned());
+        assert_eq!(finished_error(false, true, killed.clone(), ""), None, "stopped by the user");
+        assert_eq!(finished_error(false, true, None, "stderr text"), None);
+        assert_eq!(finished_error(false, false, killed, ""), Some("the harness exited with code 1".to_owned()));
+        assert_eq!(finished_error(false, false, None, "stderr text"), Some("stderr text".to_owned()));
+        assert_eq!(finished_error(true, false, None, "stderr text"), None);
+    }
+
+    /// Prompts queued during a turn the user stopped come back to the composer, also when
+    /// the harness ended that turn cleanly before the stop reached it.
+    #[test]
+    fn a_stopped_turn_sends_none_of_its_queue() {
+        assert!(queue_goes_on(true, false, true, true), "a turn that went well sends the queue on");
+        assert!(!queue_goes_on(true, true, true, true), "stopped, though it ended cleanly");
+        assert!(!queue_goes_on(false, true, true, true), "stopped and killed");
+        assert!(!queue_goes_on(false, false, true, true), "failed by itself");
+        assert!(!queue_goes_on(true, false, true, false), "a session the harness never named");
+        assert!(!queue_goes_on(true, false, false, true), "nothing queued");
     }
 
     #[test]

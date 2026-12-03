@@ -189,7 +189,7 @@ impl ThemeLibrary {
 }
 
 /// The id of a theme file: its name without `.theme.json` or `.json`.
-fn theme_id(path: &Path) -> Option<String> {
+pub fn theme_id(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let name = name
         .strip_suffix(".theme.json")
@@ -301,4 +301,17 @@ fn theme_parent(parsed: &HashMap<&str, ThemeFile>, id: &str) -> Option<Tokens<Co
         .as_deref()
         .and_then(|parent| theme_parent(parsed, parent));
     file.resolve(parent).ok().map(|(tokens, _)| tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::theme_id;
+    use std::path::Path;
+
+    #[test]
+    fn a_theme_id_drops_the_suffix_of_the_file() {
+        assert_eq!(theme_id(Path::new("themes/dusk.theme.json")).as_deref(), Some("dusk"));
+        assert_eq!(theme_id(Path::new("themes/dusk.json")).as_deref(), Some("dusk"));
+        assert_eq!(theme_id(Path::new("themes/dusk.txt")), None);
+    }
 }

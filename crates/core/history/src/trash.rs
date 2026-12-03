@@ -83,6 +83,7 @@ mod tests {
             key: SessionKey { env: EnvId::local(), harness, id: "s1".into() },
             title: String::new(),
             first_prompt: None,
+            first_attachment: false,
             cwd: None,
             git_branch: None,
             model: None,

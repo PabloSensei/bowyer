@@ -20,6 +20,38 @@ use crate::{HistorySource, KnownSummaries, parse_rfc3339_ms, text_of};
 
 pub struct ClaudeSource;
 
+/// The folder Claude Code keeps its config and sessions in on the machine of `env`:
+/// `CLAUDE_CONFIG_DIR` when it is set and not empty on this computer, else `<home>/.claude`.
+/// A host's own variable is not known here, so a host keeps `~/.claude`.
+pub fn claude_config_dir(env: &dyn Environment, home: &str) -> String {
+    config_override(env).unwrap_or_else(|| env.join(home, ".claude"))
+}
+
+/// The global settings file of Claude Code on the machine of `env` (MCP servers, projects):
+/// `.claude.json` in `CLAUDE_CONFIG_DIR` when that is set on this computer, else
+/// `<home>/.claude.json`.
+pub fn claude_global_config(env: &dyn Environment, home: &str) -> String {
+    match config_override(env) {
+        Some(dir) => env.join(&dir, ".claude.json"),
+        None => env.join(home, ".claude.json"),
+    }
+}
+
+/// `CLAUDE_CONFIG_DIR` of this computer, when `env` is this computer.
+fn config_override(env: &dyn Environment) -> Option<String> {
+    let local = env.id().is_local();
+    let value = if local { env.var("CLAUDE_CONFIG_DIR") } else { None };
+    config_dir(local, value.as_deref())
+}
+
+/// The folder `CLAUDE_CONFIG_DIR` names, with its value passed in: only on this computer,
+/// and only when it is not empty.
+fn config_dir(local: bool, value: Option<&str>) -> Option<String> {
+    let dir = value.map(str::trim).filter(|dir| local && !dir.is_empty())?;
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    Some(if trimmed.is_empty() { dir.to_owned() } else { trimmed.to_owned() })
+}
+
 const HEAD_BYTES: u64 = 96 * 1024;
 const TAIL_BYTES: u64 = 256 * 1024;
 /// How much of the start is read when the first prompt is not in [`HEAD_BYTES`]: a picture
@@ -27,28 +59,90 @@ const TAIL_BYTES: u64 = 256 * 1024;
 const LONG_HEAD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Lines that hold nothing the window draws. Checked on the raw text, before parsing: some
-/// of them are the largest lines in the file.
-const SKIPPED_TYPES: [&str; 6] = [
-    "\"type\":\"api-request",
-    "\"type\":\"file-history",
-    "\"type\":\"queue-operation\"",
-    "\"type\":\"atis-latch\"",
-    "\"type\":\"artifact-",
-    "\"type\":\"frame-link\"",
+/// of them are the largest lines in the file. `true` marks a family of types that start so.
+const SKIPPED_TYPES: [(&str, bool); 6] = [
+    ("api-request", true),
+    ("file-history", true),
+    ("queue-operation", false),
+    ("atis-latch", false),
+    ("artifact-", true),
+    ("frame-link", false),
 ];
 
-fn skipped(line: &str, files: bool) -> bool {
-    let mut end = line.len().min(160);
-    while !line.is_char_boundary(end) {
-        end -= 1;
+/// How much of a line is scanned for its own `type`. The type comes near the start; a line
+/// whose first value is huge is read as it is, even if it would be skipped.
+const TYPE_HEAD: usize = 4 * 1024;
+
+/// The `type` of a history line, from its top-level object. A line may quote another line's
+/// type in its text, or hold one in a nested block; only the line's own field says what it is.
+fn line_type(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let limit = bytes.len().min(TYPE_HEAD);
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < limit {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let key_start = i + 1;
+                let mut key_end = key_start;
+                while key_end < limit && bytes[key_end] != b'"' {
+                    if bytes[key_end] == b'\\' {
+                        key_end += 1;
+                    }
+                    key_end += 1;
+                }
+                if key_end >= limit {
+                    return None;
+                }
+                i = key_end + 1;
+                let mut colon = i;
+                while colon < limit && matches!(bytes[colon], b' ' | b'\t') {
+                    colon += 1;
+                }
+                if depth == 1 && colon < limit && bytes[colon] == b':' && &line[key_start..key_end] == "type" {
+                    let mut value_start = colon + 1;
+                    while value_start < limit && matches!(bytes[value_start], b' ' | b'\t') {
+                        value_start += 1;
+                    }
+                    if bytes.get(value_start) != Some(&b'"') {
+                        return None;
+                    }
+                    let value_start = value_start + 1;
+                    let mut value_end = value_start;
+                    while value_end < limit && bytes[value_end] != b'"' {
+                        if bytes[value_end] == b'\\' {
+                            value_end += 1;
+                        }
+                        value_end += 1;
+                    }
+                    return (value_end < limit).then(|| line.get(value_start..value_end)).flatten();
+                }
+            }
+            _ => i += 1,
+        }
     }
-    let head = &line[..end];
-    SKIPPED_TYPES.iter().filter(|marker| !(files && **marker == FILE_HISTORY)).any(|marker| head.contains(marker))
+    None
+}
+
+fn skipped(line: &str, files: bool) -> bool {
+    let Some(kind) = line_type(line) else { return false };
+    SKIPPED_TYPES
+        .iter()
+        .filter(|(name, _)| !(files && *name == FILE_HISTORY))
+        .any(|&(name, family)| if family { kind.starts_with(name) } else { kind == name })
 }
 
 /// The file history's lines: a scan skips them, a whole read keeps them for the changes of
 /// each turn.
-const FILE_HISTORY: &str = "\"type\":\"file-history";
+const FILE_HISTORY: &str = "file-history";
 
 /// The notice a compaction leaves in the conversation.
 const COMPACTED: &str = "Context compacted";
@@ -72,6 +166,8 @@ struct Facts {
     custom_title: Option<String>,
     ai_title: Option<String>,
     first_prompt: Option<String>,
+    /// The first line of the user is only a picture or a file: no prompt to name it by.
+    first_attachment: bool,
     /// The first command the user sent (a skill or a slash command with its arguments): the
     /// prompt of a session that started with one and has no other.
     first_command: Option<String>,
@@ -153,6 +249,9 @@ impl Facts {
                 self.first_prompt = Some(model::shorten(&text, 500));
             }
         }
+        if kind == "user" && self.first_prompt.is_none() && !from_tail && attachment_only(value) {
+            self.first_attachment = true;
+        }
     }
 }
 
@@ -177,7 +276,7 @@ fn turn_after(value: &Value) -> Option<TurnState> {
             let text = text_of(content);
             if text.starts_with("[Request interrupted") || text.starts_with("<local-command") || text.starts_with("<command-") {
                 Some(TurnState::Idle)
-            } else if has("tool_result") || !text.trim().is_empty() || has("image") {
+            } else if has("tool_result") || !text.trim().is_empty() || has("image") || has("document") {
                 Some(TurnState::Working)
             } else {
                 None
@@ -198,10 +297,7 @@ pub fn turn_of_tail(tail: &[u8]) -> Option<TurnState> {
 
 /// A prompt a person typed, not a tool result, a meta line or a command echo.
 fn is_human_prompt(value: &Value) -> bool {
-    if value.get("isMeta").and_then(Value::as_bool) == Some(true)
-        || value.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
-        || value.get("toolUseResult").is_some()
-    {
+    if meta_or_result(value) {
         return false;
     }
     match value.pointer("/message/content") {
@@ -211,6 +307,24 @@ fn is_human_prompt(value: &Value) -> bool {
             .any(|item| item.get("type").and_then(Value::as_str) == Some("text")),
         _ => false,
     }
+}
+
+/// A line the window does not count as a prompt: the harness's own note, a compaction or a
+/// tool's result.
+fn meta_or_result(value: &Value) -> bool {
+    value.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || value.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+        || value.get("toolUseResult").is_some()
+}
+
+/// A user line of a picture or a file and no text: the session has no prompt to name it by.
+fn attachment_only(value: &Value) -> bool {
+    if meta_or_result(value) {
+        return false;
+    }
+    let Some(Value::Array(items)) = value.pointer("/message/content") else { return false };
+    let has = |kind: &str| items.iter().any(|item| item.get("type").and_then(Value::as_str) == Some(kind));
+    !has("text") && (has("image") || has("document") || has("file"))
 }
 
 fn parse_lines(text: &str, skip_first: bool, skip_last: bool) -> impl Iterator<Item = Value> + '_ {
@@ -351,6 +465,7 @@ impl ClaudeSource {
             key: SessionKey { env: env.id(), harness: HarnessKind::Claude, id: stem(&meta.path) },
             title,
             first_prompt: facts.first_prompt.or(facts.first_command),
+            first_attachment: facts.first_attachment,
             cwd: facts.cwd,
             git_branch: facts.branch,
             model: facts.model,
@@ -372,7 +487,7 @@ impl HistorySource for ClaudeSource {
     }
 
     fn scan(&self, env: &dyn Environment, known: &dyn KnownSummaries, _cache: &Path) -> io::Result<Vec<SessionSummary>> {
-        let root = env.join(&env.join(&env.home()?, ".claude"), "projects");
+        let root = env.join(&claude_config_dir(env, &env.home()?), "projects");
         let files = env.find_files(&root, ".jsonl", 2)?;
         let mut sessions = Vec::with_capacity(files.len());
         let mut changed = Vec::new();
@@ -426,7 +541,7 @@ impl HistorySource for ClaudeSource {
                 sessions.push(summary);
             }
         }
-        Ok(sessions)
+        Ok(crate::newest_per_key(sessions))
     }
 
     fn load(&self, env: &dyn Environment, summary: &SessionSummary, _cache: &Path) -> io::Result<Transcript> {
@@ -435,9 +550,9 @@ impl HistorySource for ClaudeSource {
     }
 }
 
-/// A session without a single prompt or a title has nothing to show.
+/// A session without a prompt, a title or a picture has nothing to show.
 fn shown(summary: &SessionSummary) -> bool {
-    summary.first_prompt.is_some() || !summary.title.is_empty()
+    summary.first_prompt.is_some() || !summary.title.is_empty() || summary.first_attachment
 }
 
 fn usage_of(value: &Value) -> Option<Usage> {
@@ -491,8 +606,56 @@ impl PromptTurn {
     }
 }
 
-/// A prompt the user typed: a user line with text or a picture, not a tool result, a note of
-/// the harness or a slash command.
+/// A line of a subagent, with only what the main conversation shows of it: its calls and
+/// their results stay, its task and its own words go; `None` for a line of the conversation
+/// itself. A live turn gets the same treatment before it reaches the parser.
+fn without_subagent_words(value: &Value) -> Option<Value> {
+    let subagent = value.get("parent_tool_use_id").is_some_and(|id| !id.is_null())
+        || value.get("isSidechain").and_then(Value::as_bool) == Some(true);
+    if !subagent {
+        return None;
+    }
+    let mut value = value.clone();
+    if let Some(content) = value.pointer_mut("/message/content") {
+        let calls = match content.take() {
+            Value::Array(blocks) => blocks.into_iter().filter(|block| matches!(block.get("type").and_then(Value::as_str), Some("tool_use" | "tool_result"))).collect(),
+            _ => Vec::new(),
+        };
+        *content = Value::Array(calls);
+    }
+    Some(value)
+}
+
+/// A picture of a message: its media type and, when the history keeps it, its bytes.
+fn image_block(item: &Value) -> Block {
+    Block::Image {
+        media_type: item.pointer("/source/media_type").and_then(Value::as_str).unwrap_or("image").to_owned(),
+        data: item.pointer("/source/data").and_then(Value::as_str).map(str::to_owned),
+    }
+}
+
+/// A document a user sent (a PDF, a text file): its name and kind, as one line. The history
+/// keeps no text of it that the window could show.
+fn document_notice(item: &Value) -> String {
+    let media_type = item.pointer("/source/media_type").and_then(Value::as_str).unwrap_or("document");
+    let name = ["title", "name", "file_name"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(Value::as_str))
+        .or_else(|| item.pointer("/source/name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let kind = match media_type {
+        "application/pdf" => "PDF".to_owned(),
+        other => other.rsplit('/').next().unwrap_or(other).to_uppercase(),
+    };
+    match name {
+        Some(name) => format!("📎 {name} ({kind})"),
+        None => format!("📎 {kind}"),
+    }
+}
+
+/// A prompt the user typed: a user line with text, a picture or a document, not a tool
+/// result, a note of the harness or a slash command.
 fn is_prompt(value: &Value) -> bool {
     if value.get("type").and_then(Value::as_str) != Some("user")
         || value.get("isMeta").and_then(Value::as_bool) == Some(true)
@@ -506,7 +669,7 @@ fn is_prompt(value: &Value) -> bool {
         Some(Value::Array(items)) => {
             let kind = |item: &Value| item.get("type").and_then(Value::as_str).map(str::to_owned);
             !items.iter().any(|item| kind(item).as_deref() == Some("tool_result"))
-                && items.iter().any(|item| matches!(kind(item).as_deref(), Some("text") | Some("image")))
+                && items.iter().any(|item| matches!(kind(item).as_deref(), Some("text") | Some("image") | Some("document")))
         }
         _ => false,
     }
@@ -531,6 +694,10 @@ impl ClaudeParser {
 
     pub fn feed(&mut self, value: &Value) {
     self.follow_prompt(value);
+    // A subagent's lines are in the same stream and the same history file: its task would
+    // read as a prompt of the user and its words as the answer.
+    let filtered = without_subagent_words(value);
+    let value = filtered.as_ref().unwrap_or(value);
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     let timestamp_ms = value
         .get("timestamp")
@@ -677,18 +844,13 @@ impl ClaudeParser {
                                     blocks.push(Block::Text { text });
                                 }
                             }
-                            Some("image") => blocks.push(Block::Image {
-                                media_type: item
-                                    .pointer("/source/media_type")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("image")
-                                    .to_owned(),
-                                data: item.pointer("/source/data").and_then(Value::as_str).map(str::to_owned),
-                            }),
+                            Some("image") => blocks.push(image_block(item)),
+                            Some("document") => blocks.push(Block::Notice { text: document_notice(item) }),
                             Some("tool_result") => {
                                 let tool_id = item.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
+                                let content = item.get("content").unwrap_or(&Value::Null);
                                 let result = ToolResult {
-                                    text: text_of(item.get("content").unwrap_or(&Value::Null)),
+                                    text: text_of(content),
                                     is_error: item.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                                 };
                                 if let Some(&(entry, block)) = self.calls.get(tool_id)
@@ -702,6 +864,16 @@ impl ClaudeParser {
                                         }
                                         _ => result,
                                     });
+                                    // A picture a tool gave back (a screenshot, a page) goes to
+                                    // the answer that made the call, after it: it is not a
+                                    // prompt. Appended, so the places of the calls hold.
+                                    let pictures = content
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
+                                        .map(image_block);
+                                    self.transcript.entries[entry].blocks.extend(pictures);
                                 }
                             }
                             _ => {}
@@ -1063,6 +1235,19 @@ fn assistant_blocks(value: &Value) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
 
+    /// Claude Code keeps its folder where `CLAUDE_CONFIG_DIR` says when it is set and not
+    /// empty, and in the home folder otherwise. Passed in, so no test changes the process
+    /// environment.
+    #[test]
+    fn the_claude_folder_follows_the_config_variable() {
+        assert_eq!(super::config_dir(true, None), None);
+        assert_eq!(super::config_dir(true, Some("")), None);
+        assert_eq!(super::config_dir(true, Some("  ")), None);
+        assert_eq!(super::config_dir(true, Some("/srv/claude/")).as_deref(), Some("/srv/claude"));
+        assert_eq!(super::config_dir(true, Some("C:\\cfg\\")).as_deref(), Some("C:\\cfg"));
+        assert_eq!(super::config_dir(false, Some("/srv/claude")), None, "a host keeps ~/.claude");
+    }
+
     /// The text of a skill Claude Code loads folds into the call of the skill, from the
     /// stream (no meta mark) and from the history (meta, after the result).
     #[test]
@@ -1095,9 +1280,102 @@ mod tests {
         assert!(matches!(last.blocks.as_slice(), [Block::Notice { text }] if text == "⚙ Skill loaded: shop"), "{last:?}");
     }
 
+    /// A document a user sent is a line with its name and kind; a picture inside a tool's
+    /// result comes after the call, not lost with the text of the result.
+    #[test]
+    fn a_document_and_a_tool_results_picture_show() {
+        let text = [
+            r#"{"type":"user","uuid":"u0","message":{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AA=="},"title":"report.pdf"}]}}"#,
+            r#"{"type":"assistant","uuid":"a1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}"#,
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"see the shot"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]}}"#,
+        ]
+        .join("\n");
+        let transcript = parse_transcript(&text);
+        assert!(
+            matches!(&transcript.entries[0].blocks[..], [Block::Notice { text }] if text == "📎 report.pdf (PDF)"),
+            "{:?}",
+            transcript.entries[0].blocks
+        );
+        let result = transcript.entries.iter().flat_map(|entry| &entry.blocks).find_map(|block| match block {
+            Block::ToolCall { result, .. } => result.clone(),
+            _ => None,
+        });
+        assert_eq!(result.unwrap().text, "see the shot");
+        // The picture belongs to the answer that made the call, not to a new prompt.
+        assert_eq!(transcript.entries.len(), 2, "{:?}", transcript.entries);
+        assert_eq!(transcript.entries[1].role, Role::Assistant);
+        assert!(
+            matches!(
+                &transcript.entries[1].blocks[..],
+                [Block::ToolCall { .. }, Block::Image { media_type, data: Some(data) }] if media_type == "image/png" && data == "AA=="
+            ),
+            "{:?}",
+            transcript.entries[1].blocks
+        );
+        assert_eq!(turn_of_tail(text.as_bytes()), Some(TurnState::Working), "the picture's line is still a tool result");
+    }
+
+    /// A line is skipped by its own `type`, not by a type quoted in its text or held in a
+    /// nested block.
+    #[test]
+    fn only_the_lines_own_type_skips_it() {
+        let quoted = r#"{"type":"user","message":{"role":"user","content":"The text says \"type\":\"frame-link\"."}}"#;
+        assert!(!skipped(quoted, false), "a quoted type is not the line's");
+        let nested = r#"{"type":"user","message":{"role":"user","content":[{"type":"frame-link","text":"x"}]}}"#;
+        assert!(!skipped(nested, false), "a nested type is not the line's");
+        assert!(skipped(r#"{"type":"frame-link","data":{}}"#, false));
+        assert!(skipped(r#"{"type":"api-request-1","data":{}}"#, false), "a prefix marks the family");
+        assert!(skipped(r#"{"type":"frame-link","data":{}}"#, true), "a whole read skips everything but the file history");
+        assert!(skipped(r#"{"type":"file-history-snapshot","messageId":"p"}"#, false));
+        assert!(!skipped(r#"{"type":"file-history-snapshot","messageId":"p"}"#, true));
+        assert!(!skipped(r#"{"message":{"type":"user"},"type":"user"}"#, false), "a type before the line's own object");
+        assert!(skipped(r#"{"message":{"type":"frame-link"},"type":"queue-operation"}"#, false), "the own type after a nested one");
+        assert!(!skipped(r#"{"type":"frame-link-x","data":{}}"#, false), "a single type matches whole");
+        assert!(skipped(r#"{"parentUuid":null, "isSidechain":false, "type" : "atis-latch"}"#, false), "spaces around the colon");
+    }
+
     use super::*;
     use envs::LocalEnvironment;
     use test_support::TempDir;
+
+    /// A subagent's lines are in the history file too: its task and its words are not a
+    /// prompt and an answer of the conversation; its calls are, with their results.
+    #[test]
+    fn a_subagent_in_the_history_shows_by_its_calls_not_its_words() {
+        let text = [
+            r#"{"type":"user","uuid":"p1","parentUuid":null,"message":{"role":"user","content":"How much is the kettle?"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"p1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Task","input":{"description":"Find prices","prompt":"Find the price of the kettle."}}]}}"#,
+            r#"{"type":"user","uuid":"s1","parentUuid":"t1","isSidechain":true,"message":{"role":"user","content":[{"type":"text","text":"Find the price of the kettle."}]}}"#,
+            r#"{"type":"assistant","uuid":"s2","parentUuid":"s1","isSidechain":true,"message":{"id":"sm1","role":"assistant","content":[{"type":"thinking","thinking":"Where to look."},{"type":"text","text":"Let me look it up."},{"type":"tool_use","id":"w1","name":"WebFetch","input":{"url":"https://example.com/kettle"}}]}}"#,
+            r#"{"type":"user","uuid":"s3","parentUuid":"s2","isSidechain":true,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"w1","content":"Kettle: 99"}]}}"#,
+            r#"{"type":"assistant","uuid":"s4","parentUuid":"s3","isSidechain":true,"message":{"id":"sm2","role":"assistant","content":[{"type":"text","text":"The kettle costs 99."}]}}"#,
+            r#"{"type":"user","uuid":"u2","parentUuid":"t1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"The kettle costs 99."}]}}"#,
+            r#"{"type":"assistant","uuid":"a2","parentUuid":"u2","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"It costs 99."}]}}"#,
+        ]
+        .join("\n");
+        let transcript = parse_transcript(&text);
+        let words: Vec<&str> = transcript
+            .entries
+            .iter()
+            .filter(|entry| entry.role != Role::System)
+            .flat_map(|entry| &entry.blocks)
+            .filter_map(|block| match block {
+                Block::Text { text } | Block::Thinking { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(words, ["How much is the kettle?", "It costs 99."], "a subagent's words stay out");
+        let calls: Vec<(&str, bool)> = transcript
+            .entries
+            .iter()
+            .flat_map(|entry| &entry.blocks)
+            .filter_map(|block| match block {
+                Block::ToolCall { name, result, .. } => Some((name.as_str(), result.is_some())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [("Task", true), ("WebFetch", true)], "its calls and their results stay");
+    }
 
     #[test]
     fn the_end_of_a_history_tells_where_the_turn_stands() {
@@ -1560,6 +1838,57 @@ Task 0.16: previews"), "Task 0.16: previews");
         assert_eq!(sessions[0].first_prompt.as_deref(), Some("What is wrong on this screen?"));
         assert_eq!(sessions[0].cwd.as_deref(), Some("/work/app"));
         assert_eq!(model::format_ms_utc(sessions[0].created_ms).get(..16), Some("2026-11-01 10:00"));
+    }
+
+    /// A session begun with a picture and no text has neither a prompt nor a title, but it
+    /// shows: the window names it by a label and the day. A session with nothing at all in
+    /// it still does not.
+    #[test]
+    fn a_session_started_by_a_picture_alone_shows() {
+        let dir = TempDir::new("claude_scan_picture_only");
+        let projects = dir.path().join(".claude/projects/-work-app");
+        std::fs::create_dir_all(&projects).unwrap();
+        let first = serde_json::json!({
+            "parentUuid": null, "type": "user", "uuid": "u1", "timestamp": "2026-11-01T10:00:00.000Z", "cwd": "/work/app", "sessionId": "s1",
+            "message": {"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+            ]}
+        });
+        std::fs::write(projects.join("s1.jsonl"), format!("{first}\n")).unwrap();
+        std::fs::write(projects.join("empty.jsonl"), "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[]}}\n").unwrap();
+        let sessions = ClaudeSource.scan(&LocalEnvironment::with_home(dir.path()), &(), dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1, "the empty session stays out");
+        assert!(sessions[0].first_prompt.is_none());
+        assert!(sessions[0].title.is_empty());
+        assert!(sessions[0].first_attachment);
+        assert_eq!(sessions[0].cwd.as_deref(), Some("/work/app"));
+    }
+
+    /// A copied history file has the same id as the original: one row stands for both, and
+    /// it is the newer file, so opening it opens what was written last.
+    #[test]
+    fn a_copied_file_with_the_same_id_keeps_the_newer_copy() {
+        let dir = TempDir::new("claude_scan_copy");
+        let older = dir.path().join(".claude/projects/-work-old");
+        let newer = dir.path().join(".claude/projects/-work-new");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::create_dir_all(&newer).unwrap();
+        let prompt = |text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user", "uuid": "u1", "timestamp": "2026-11-01T10:00:00.000Z", "cwd": "/work/app", "sessionId": "same",
+                    "message": {"role": "user", "content": text}
+                })
+            )
+        };
+        std::fs::write(older.join("same.jsonl"), prompt("older copy")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(newer.join("same.jsonl"), prompt("newer copy")).unwrap();
+        let sessions = ClaudeSource.scan(&LocalEnvironment::with_home(dir.path()), &(), dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1, "one row for one id");
+        assert_eq!(sessions[0].first_prompt.as_deref(), Some("newer copy"));
+        assert!(sessions[0].source.path.contains("-work-new"), "{}", sessions[0].source.path);
     }
 
     /// A session whose file changed but did not read this time stays as it was known.

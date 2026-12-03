@@ -21,12 +21,18 @@ fn main() {
                 println!("{}: {} sessions ({titled} titled, {with_cwd} with cwd) in {:?}", source.harness(), sessions.len(), started.elapsed());
                 let mut sorted = sessions.clone();
                 sorted.sort_by_key(|s| std::cmp::Reverse(s.source.size));
-                for summary in sorted.iter().take(1).chain(sessions.iter().max_by_key(|s| s.updated_ms)) {
+                // BOWYER_TOP=n times the n largest sessions instead of the largest one.
+                let top = std::env::var("BOWYER_TOP").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+                for summary in sorted.iter().take(top).chain(sessions.iter().max_by_key(|s| s.updated_ms)) {
                     let started = Instant::now();
                     match source.load(env, summary, &cache) {
-                        Ok(t) => println!("  load {} KB: {} entries, {} changes, {} tasks, ctx {:?}, total out {} in {:?}",
-                            summary.source.size / 1024, t.entries.len(), t.changes().len(), t.tasks(false).len(),
-                            t.last_usage.map(|u| u.context()), t.total_usage.output, started.elapsed()),
+                        Ok(t) => {
+                            // Answers with nothing to show: a part of the history not read.
+                            let empty = t.entries.iter().filter(|e| e.role == model::Role::Assistant && e.blocks.is_empty()).count();
+                            println!("  load {} KB: {} entries ({empty} empty answers), {} changes, {} tasks, ctx {:?}, total out {} in {:?}",
+                                summary.source.size / 1024, t.entries.len(), t.changes().len(), t.tasks(false).len(),
+                                t.last_usage.map(|u| u.context()), t.total_usage.output, started.elapsed())
+                        }
                         Err(e) => println!("  load error: {e}"),
                     }
                 }

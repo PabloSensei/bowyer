@@ -67,8 +67,8 @@ fn tool_view(name: &str, kind: ToolKind, input: &Value, result: &Option<ToolResu
     let summary = model::shorten(summary.lines().next().unwrap_or(""), 160);
     let diff = match kind {
         ToolKind::Edit => {
-            let old = field(input, &["old_string", "oldString", "old_str"]).unwrap_or("");
-            let new = field(input, &["new_string", "newString", "new_str", "content", "input", "patch"]).unwrap_or("");
+            let old = field(input, &["old_string", "oldString", "oldText", "old_str"]).unwrap_or("");
+            let new = field(input, &["new_string", "newString", "newText", "new_str", "content", "input", "patch"]).unwrap_or("");
             (!old.is_empty() || !new.is_empty()).then(|| (old.to_owned(), new.to_owned()))
         }
         _ => None,
@@ -98,7 +98,8 @@ fn item_of(entry: &Entry) -> Item {
                     continue;
                 }
                 texts.push(text.trim());
-                pieces.push(Piece::Markdown(markdown::parse(text)));
+                let blocks = if entry.role == Role::User { markdown::parse_prompt(text) } else { markdown::parse(text) };
+                pieces.push(Piece::Markdown(blocks));
             }
             Block::Thinking { text } => pieces.push(Piece::Thinking(text.clone())),
             Block::ToolCall { name, kind, input, result, .. } => {
@@ -216,6 +217,21 @@ mod tests {
         let shown = items(&transcript);
         assert_eq!(shown[0].branch, Some(("a1".to_owned(), "Remember BANANA.".to_owned())));
         assert_eq!(shown[1].branch, None);
+    }
+
+    #[test]
+    fn an_edit_with_pis_argument_names_shows_its_diff() {
+        let block = Block::ToolCall {
+            id: "e".into(),
+            name: "edit".into(),
+            kind: ToolKind::Edit,
+            input: json!({"path": "src/a.rs", "oldText": "one", "newText": "two"}),
+            result: None,
+        };
+        let item = item_of(&entry(Role::Assistant, vec![block]));
+        let Piece::Tools(run) = &item.pieces[0] else { panic!("a tool run") };
+        assert_eq!(run[0].summary, "src/a.rs");
+        assert_eq!(run[0].diff, Some(("one".to_owned(), "two".to_owned())));
     }
 
     #[test]

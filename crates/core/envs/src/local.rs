@@ -69,6 +69,15 @@ impl Environment for LocalEnvironment {
         cfg!(windows)
     }
 
+    /// The process's own variable; none for a computer with a home of its own (a test's
+    /// folder), whose variables would belong to someone else.
+    fn var(&self, name: &str) -> Option<String> {
+        if self.home.is_some() {
+            return None;
+        }
+        std::env::var(name).ok()
+    }
+
     fn home(&self) -> io::Result<String> {
         if let Some(home) = &self.home {
             return Ok(home.to_string_lossy().into_owned());

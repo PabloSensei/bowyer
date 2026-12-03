@@ -381,6 +381,13 @@ pub struct HostKeys {
     pub fingerprints: Vec<String>,
 }
 
+/// The remote script that adds input to a run: the FIFO of the turn must still be there,
+/// or nothing reads the input file and the answer would be lost without a word.
+fn append_input_script(run: &str) -> String {
+    let run = shell_quote(run);
+    format!("f=\"$HOME/.cache/bowyer/runs/\"{run}.fifo; [ -p \"$f\" ] || exit 1; cat >> \"$HOME/.cache/bowyer/runs/\"{run}.in")
+}
+
 #[derive(Clone)]
 pub struct SshEnvironment {
     /// The alias of `~/.ssh/config` or `user@host`.
@@ -717,9 +724,10 @@ impl SshEnvironment {
         self.detached_run(program, args, cwd, run, true)
     }
 
-    /// Adds `input` to the standard input of a run of [`Self::detached_answered`].
+    /// Adds `input` to the standard input of a run of [`Self::detached_answered`]. Fails when
+    /// the turn is over and its FIFO is gone, so the window can say the turn has ended.
     pub fn append_input(&self, run: &str, input: &[u8]) -> io::Result<()> {
-        let script = format!("cat >> \"$HOME/.cache/bowyer/runs/\"{}.in", shell_quote(run));
+        let script = append_input_script(run);
         let mut command = self.base_command();
         command.arg("--").arg(script);
         hide_console(&mut command);
@@ -877,6 +885,29 @@ fn stop_script(run: &str) -> String {
     )
 }
 
+/// The script of [`Environment::find_files`]. `-H` follows the root itself when it is a
+/// symlink, as the local reader does, and nothing below it.
+fn find_files_script(root: &str, suffix: &str, max_depth: u32) -> String {
+    format!(
+        "[ -d {root} ] || exit 0; find -H {root} -maxdepth {max_depth} -type f -name {pattern} -printf '%p\\t%s\\t%T@\\t%y\\n'",
+        root = remote_path(root),
+        pattern = shell_quote(&format!("*{suffix}")),
+    )
+}
+
+/// The script of [`Environment::read_dir`], with the root symlink followed as locally.
+fn read_dir_script(path: &str) -> String {
+    format!(
+        "[ -d {p} ] || {{ echo 'No such file' >&2; exit 2; }}; find -H {p} -mindepth 1 -maxdepth 1 -printf '%p\\t%s\\t%T@\\t%y\\n'",
+        p = remote_path(path),
+    )
+}
+
+/// The script of [`Environment::stat`], which reads the target of a symlinked file.
+fn stat_script(path: &str) -> String {
+    format!("find -H {p} -maxdepth 0 -printf '%p\\t%s\\t%T@\\t%y\\n'", p = remote_path(path))
+}
+
 impl Environment for SshEnvironment {
     fn id(&self) -> EnvId {
         EnvId::ssh(&self.host)
@@ -895,20 +926,11 @@ impl Environment for SshEnvironment {
     }
 
     fn find_files(&self, root: &str, suffix: &str, max_depth: u32) -> io::Result<Vec<FileMeta>> {
-        let script = format!(
-            "[ -d {root} ] || exit 0; find {root} -maxdepth {max_depth} -type f -name {pattern} -printf '%p\\t%s\\t%T@\\t%y\\n'",
-            root = remote_path(root),
-            pattern = shell_quote(&format!("*{suffix}")),
-        );
-        Ok(parse_listing(&self.script_text(&script)?))
+        Ok(parse_listing(&self.script_text(&find_files_script(root, suffix, max_depth))?))
     }
 
     fn read_dir(&self, path: &str) -> io::Result<Vec<FileMeta>> {
-        let script = format!(
-            "[ -d {p} ] || {{ echo 'No such file' >&2; exit 2; }}; find {p} -mindepth 1 -maxdepth 1 -printf '%p\\t%s\\t%T@\\t%y\\n'",
-            p = remote_path(path),
-        );
-        let mut entries = parse_listing(&self.script_text(&script)?);
+        let mut entries = parse_listing(&self.script_text(&read_dir_script(path))?);
         entries.sort_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
         });
@@ -955,11 +977,7 @@ impl Environment for SshEnvironment {
     }
 
     fn stat(&self, path: &str) -> io::Result<FileMeta> {
-        let script = format!(
-            "find {p} -maxdepth 0 -printf '%p\\t%s\\t%T@\\t%y\\n'",
-            p = remote_path(path)
-        );
-        parse_listing(&self.script_text(&script)?).into_iter().next().ok_or_else(|| not_found(path))
+        parse_listing(&self.script_text(&stat_script(path))?).into_iter().next().ok_or_else(|| not_found(path))
     }
 
     fn local_copy(&self, path: &str, cache: &Path) -> io::Result<PathBuf> {
@@ -1116,6 +1134,19 @@ mod tests {
         assert_eq!(hosts[1].hostname.as_deref(), Some("10.0.0.10"));
         assert_eq!(hosts[1].port, Some(2222));
         assert_eq!(hosts[2].hostname.as_deref(), Some("git.example.com"));
+    }
+
+    #[test]
+    fn listing_scripts_follow_a_symlinked_root() {
+        let scripts = [
+            find_files_script("~/.claude", ".jsonl", 4),
+            read_dir_script("~/work"),
+            stat_script("~/work/session.jsonl"),
+        ];
+        for script in scripts {
+            assert!(script.contains("find -H "), "{script}");
+            assert_eq!(script.matches("find ").count(), 1, "{script}");
+        }
     }
 
     #[test]
@@ -1544,6 +1575,16 @@ mod tests {
         let wrong = wrong.expect_err("a wrong passphrase opens nothing").to_string();
         assert!(host_takes_no_password(&wrong), "{wrong}");
         assert_eq!(String::from_utf8_lossy(&right.unwrap()).trim(), "in");
+    }
+
+    /// An answer goes only into a run whose FIFO is still there: otherwise it would land in
+    /// a plain file that nothing reads, and the window would think it had been delivered.
+    #[test]
+    fn an_answer_is_written_only_while_the_turn_has_its_fifo() {
+        let script = append_input_script("17-43");
+        assert!(script.contains("[ -p \"$f\" ] || exit 1"), "{script}");
+        assert!(script.contains(r#"f="$HOME/.cache/bowyer/runs/"17-43.fifo"#), "{script}");
+        assert!(script.ends_with(r#"cat >> "$HOME/.cache/bowyer/runs/"17-43.in"#), "{script}");
     }
 
     #[test]

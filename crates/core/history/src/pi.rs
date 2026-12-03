@@ -79,6 +79,14 @@ fn content_blocks(content: &Value) -> Vec<Block> {
         .collect()
 }
 
+/// A message whose content is pictures or files and no text: the session has no prompt to
+/// name it by.
+fn attachment_only(content: &Value) -> bool {
+    let Some(items) = content.as_array() else { return false };
+    let has = |kind: &str| items.iter().any(|item| item.get("type").and_then(Value::as_str) == Some(kind));
+    !has("text") && (has("image") || has("file") || has("document"))
+}
+
 /// The session id in a file name: `<timestamp>_<id>.jsonl`.
 pub fn id_of_file(path: &str) -> Option<String> {
     let name = path.rsplit(['/', '\\']).next()?;
@@ -96,6 +104,8 @@ pub struct Parsed {
     pub updated_ms: Option<i64>,
     pub title: Option<String>,
     pub first_prompt: Option<String>,
+    /// The first prompt is only a picture or a file: no text to name it by.
+    pub first_attachment: bool,
     pub transcript: Transcript,
     /// Where the turn stands after the last message: a prompt or a tool's result means the
     /// model works, an answer that calls tools waits on them, any other answer is the
@@ -143,6 +153,7 @@ pub fn parse(text: &str) -> Parsed {
         updated_ms: None,
         title: None,
         first_prompt: None,
+        first_attachment: false,
         transcript: Transcript::default(),
         turn: None,
     };
@@ -216,10 +227,12 @@ pub fn parse(text: &str) -> Parsed {
                 match message.get("role").and_then(Value::as_str).unwrap_or("") {
                     "user" => {
                         let blocks = content_blocks(message.get("content").unwrap_or(&Value::Null));
-                        if parsed.first_prompt.is_none()
-                            && let Some(Block::Text { text }) = blocks.iter().find(|b| matches!(b, Block::Text { .. }))
-                        {
-                            parsed.first_prompt = Some(model::shorten(text.trim(), 500));
+                        if parsed.first_prompt.is_none() {
+                            if let Some(Block::Text { text }) = blocks.iter().find(|b| matches!(b, Block::Text { .. })) {
+                                parsed.first_prompt = Some(model::shorten(text.trim(), 500));
+                            } else if attachment_only(message.get("content").unwrap_or(&Value::Null)) {
+                                parsed.first_attachment = true;
+                            }
                         }
                         parsed.turn = Some(TurnState::Working);
                         if !blocks.is_empty() {
@@ -331,7 +344,7 @@ impl HistorySource for PiSource {
                 }
             };
             let parsed = parse(&String::from_utf8_lossy(&bytes));
-            if parsed.first_prompt.is_none() && parsed.title.is_none() {
+            if parsed.first_prompt.is_none() && parsed.title.is_none() && !parsed.first_attachment {
                 continue;
             }
             let Some(id) = parsed.id.clone().or_else(|| id_of_file(&meta.path)) else { continue };
@@ -339,6 +352,7 @@ impl HistorySource for PiSource {
                 key: SessionKey { env: env.id(), harness: HarnessKind::Pi, id },
                 title: parsed.title.unwrap_or_default(),
                 first_prompt: parsed.first_prompt,
+                first_attachment: parsed.first_attachment,
                 cwd: parsed.cwd,
                 git_branch: None,
                 model: parsed.transcript.model.clone(),
@@ -412,6 +426,24 @@ mod tests {
         assert_eq!(id_of_file("/h/.pi/agent/sessions/--w--/2026-03-01T10-00-00-000Z_abc-123.jsonl").as_deref(), Some("abc-123"));
         let forked = r#"{"type":"session","version":3,"id":"child","timestamp":"2026-03-01T10:00:00.000Z","cwd":"/w","parentSession":"/h/.pi/agent/sessions/--w--/2026-03-01T09-00-00-000Z_parent-1.jsonl"}"#;
         assert_eq!(parse(forked).parent.as_deref(), Some("parent-1"));
+    }
+
+    /// A session begun with a picture and no text has no prompt to name it by, but it shows.
+    #[test]
+    fn a_session_started_by_a_picture_alone_shows() {
+        let dir = TempDir::new("pi_scan_picture");
+        let folder = dir.path().join(".pi/agent/sessions/--w--");
+        std::fs::create_dir_all(&folder).unwrap();
+        let header = r#"{"type":"session","version":3,"id":"pic","timestamp":"2026-03-01T10:00:00.000Z","cwd":"/w"}"#;
+        let picture = r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-03-01T10:00:01.000Z","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"AAAA"}],"timestamp":1772359201000}}"#;
+        std::fs::write(folder.join("2026-03-01T10-00-00-000Z_pic.jsonl"), format!("{header}\n{picture}\n")).unwrap();
+        let env = LocalEnvironment::with_home(dir.path());
+        let sessions = PiSource.scan(&env, &(), dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].first_prompt.is_none());
+        assert!(sessions[0].first_attachment);
+        let transcript = PiSource.load(&env, &sessions[0], dir.path()).unwrap();
+        assert!(matches!(transcript.entries[0].blocks[0], Block::Image { .. }));
     }
 
     #[test]

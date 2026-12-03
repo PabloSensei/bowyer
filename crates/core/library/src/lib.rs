@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 mod tree;
 
-pub use tree::{Above, Grouping, PINNED_GROUP, RECENT_GROUP, SessionStart, SortOrder, TreeNode, TreeNodeKind, above_session, build_tree, flatten_visible, link_started, project_root, recent_group};
+pub use tree::{Above, Grouping, NO_FOLDER, PINNED_GROUP, RECENT_GROUP, SessionStart, SortOrder, TreeNode, TreeNodeKind, above_session, build_tree, flatten_visible, link_started, project_root, recent_group};
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
@@ -829,6 +829,7 @@ mod tests {
             key: SessionKey { env: EnvId::local(), harness: HarnessKind::Claude, id: id.into() },
             title: title.into(),
             first_prompt: Some(format!("prompt of {title}")),
+            first_attachment: false,
             cwd: Some(cwd.into()),
             git_branch: None,
             model: None,

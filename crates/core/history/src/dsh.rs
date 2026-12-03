@@ -23,7 +23,8 @@ use crate::{HistorySource, KnownSummaries, text_of};
 
 pub struct DshSource;
 
-/// Decodes concatenated zstd frames; plain JSON lines pass through.
+/// Decodes concatenated zstd frames; plain JSON lines pass through. A last frame still being
+/// written (or left half-written by a crash) keeps what came before it.
 pub fn decode(bytes: &[u8]) -> io::Result<Vec<u8>> {
     const MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
     if !bytes.starts_with(&MAGIC) {
@@ -33,9 +34,19 @@ pub fn decode(bytes: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     while (cursor.position() as usize) < bytes.len() {
         let before = cursor.position();
-        let mut decoder =
-            ruzstd::decoding::StreamingDecoder::new(&mut cursor).map_err(|e| io::Error::other(e.to_string()))?;
-        decoder.read_to_end(&mut out)?;
+        // What the frames before this one gave: a frame that does not decode leaves nothing
+        // of its own, and the frames after it are not looked for.
+        let kept = out.len();
+        let decoded = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
+            .map_err(|e| io::Error::other(e.to_string()))
+            .and_then(|mut decoder| decoder.read_to_end(&mut out));
+        if let Err(error) = decoded {
+            out.truncate(kept);
+            if out.is_empty() {
+                return Err(error);
+            }
+            break;
+        }
         if cursor.position() == before {
             break;
         }
@@ -111,6 +122,8 @@ pub struct Parsed {
     pub updated_ms: Option<i64>,
     pub title: Option<String>,
     pub first_prompt: Option<String>,
+    /// The first prompt is only a picture or a file: no text to name it by.
+    pub first_attachment: bool,
     pub transcript: Transcript,
     /// Where the turn stands after the last message: a prompt or a tool's result means the
     /// model works, an answer with calls of tools waits on them, an answer without is the
@@ -127,6 +140,7 @@ pub fn parse(text: &str) -> Parsed {
         updated_ms: None,
         title: None,
         first_prompt: None,
+        first_attachment: false,
         transcript: Transcript::default(),
         turn: None,
     };
@@ -152,10 +166,12 @@ pub fn parse(text: &str) -> Parsed {
             "session/title" => parsed.title = data.get("title").and_then(Value::as_str).map(str::to_owned),
             "user/message" => {
                 let blocks = content_blocks(data.get("content").unwrap_or(&Value::Null));
-                if parsed.first_prompt.is_none()
-                    && let Some(Block::Text { text }) = blocks.first()
-                {
-                    parsed.first_prompt = Some(model::shorten(text.trim(), 500));
+                if parsed.first_prompt.is_none() {
+                    if let Some(Block::Text { text }) = blocks.iter().find(|b| matches!(b, Block::Text { .. })) {
+                        parsed.first_prompt = Some(model::shorten(text.trim(), 500));
+                    } else if attachment_only(data.get("content").unwrap_or(&Value::Null)) {
+                        parsed.first_attachment = true;
+                    }
                 }
                 parsed.turn = Some(TurnState::Working);
                 if !blocks.is_empty() {
@@ -238,6 +254,14 @@ pub fn parse(text: &str) -> Parsed {
     parsed
 }
 
+/// A message whose content is pictures or files and no text: the session has no prompt to
+/// name it by.
+fn attachment_only(content: &Value) -> bool {
+    let Some(items) = content.as_array() else { return false };
+    let has = |kind: &str| items.iter().any(|item| item.get("type").and_then(Value::as_str) == Some(kind));
+    !has("text") && (has("image") || has("file") || has("document"))
+}
+
 fn dsh_home(env: &dyn Environment) -> io::Result<String> {
     Ok(env.join(&env.home()?, ".dsh"))
 }
@@ -283,7 +307,7 @@ impl HistorySource for DshSource {
                 }
             };
             let parsed = parse(&String::from_utf8_lossy(&bytes));
-            if parsed.first_prompt.is_none() && parsed.title.is_none() {
+            if parsed.first_prompt.is_none() && parsed.title.is_none() && !parsed.first_attachment {
                 continue;
             }
             let dir = session_dir(&meta.path);
@@ -292,6 +316,7 @@ impl HistorySource for DshSource {
                 key: SessionKey { env: env.id(), harness: HarnessKind::DeepSeek, id: parsed.id.unwrap_or(fallback_id) },
                 title: parsed.title.unwrap_or_default(),
                 first_prompt: parsed.first_prompt,
+                first_attachment: parsed.first_attachment,
                 cwd: parsed.cwd,
                 git_branch: None,
                 model: parsed.transcript.model.clone(),
@@ -333,6 +358,24 @@ mod tests {
         assert!(text.starts_with(HEADER));
         assert!(text.contains("session/title"));
         assert_eq!(decode(b"{\"plain\":1}").unwrap(), b"{\"plain\":1}");
+    }
+
+    /// A file being written ends in a frame that is not whole yet, and a crash may leave one
+    /// that never will be: the frames before it still read.
+    #[test]
+    fn a_half_written_last_frame_keeps_the_frames_before_it() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        let mut bytes = compress_to_vec(format!("{HEADER}\n{BODY}\n").as_bytes(), CompressionLevel::Fastest);
+        let next = compress_to_vec(format!("{BODY}\n").as_bytes(), CompressionLevel::Fastest);
+        bytes.extend(&next[..next.len() / 2]);
+        let text = String::from_utf8(decode(&bytes).unwrap()).unwrap();
+        assert!(text.contains("session/title"), "the whole first frame stays");
+        let parsed = parse(&text);
+        assert_eq!(parsed.first_prompt.as_deref(), Some("List the files"));
+        assert_eq!(text, format!("{HEADER}\n{BODY}\n"), "nothing of the broken frame is left");
+        // Nothing readable at all is still an error, even when part of it decoded.
+        assert!(decode(&[0x28, 0xB5, 0x2F, 0xFD, 0xFF]).is_err(), "a first frame that cannot decode");
+        assert!(decode(&next[..next.len() / 2]).is_err(), "a half-written first frame");
     }
 
     /// A session file that does not unpack leaves the other sessions in the scan.
@@ -388,5 +431,21 @@ mod tests {
         assert_eq!(transcript.tasks(false)[0].title, "ls");
         assert_eq!(transcript.tasks(false)[0].status, model::TaskStatus::Done);
         assert_eq!(transcript.last_usage.map(|u| u.context()), Some(3970));
+    }
+
+    /// A session begun with a picture and no text has no prompt to name it by, but it has
+    /// the picture: the window names it by a label and the day.
+    #[test]
+    fn a_session_started_by_a_picture_alone_is_kept() {
+        let text = concat!(
+            r#"{"type":"session","id":"s","cwd":"/w"}"#,
+            "\n",
+            r#"{"type":"user/message","data":{"content":[{"type":"image","mediaType":"image/png","data":"AAAA"}]},"seq":1,"time":1}"#
+        );
+        let parsed = parse(text);
+        assert!(parsed.first_prompt.is_none());
+        assert!(parsed.first_attachment);
+        let empty = parse(r#"{"type":"user/message","data":{"content":[]},"seq":1,"time":1}"#);
+        assert!(!empty.first_attachment, "a message with nothing shows nothing");
     }
 }

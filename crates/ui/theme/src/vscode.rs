@@ -98,7 +98,7 @@ pub fn from_vscode(text: &str, name: &str, read: &dyn Fn(&str) -> Option<String>
     let mut rules = Vec::new();
     let mut kind = None;
     let mut label = None;
-    collect(text, read, 0, &mut colors, &mut rules, &mut kind, &mut label)?;
+    collect(text, read, "", 0, &mut colors, &mut rules, &mut kind, &mut label)?;
     if colors.is_empty() && rules.is_empty() {
         return Err(ThemeError::new("no colors and no tokenColors in the file"));
     }
@@ -163,11 +163,38 @@ struct Rule {
     background: Option<String>,
 }
 
+/// `path` resolved against `base`, the path of the file that names it relative to the
+/// imported theme: `./themes/base.json` in the theme names `themes/base.json`, and
+/// `./syntax.json` there names the file next to it. An absolute path stays as it is.
+fn resolve_path(base: &str, path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+        return path;
+    }
+    let mut parts: Vec<&str> = base.split('/').collect();
+    parts.pop();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(last) if *last != ".." && !last.is_empty() => {
+                    parts.pop();
+                }
+                _ => parts.push(".."),
+            },
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
 /// Reads one file and the files it includes into the colours and rules, the included
-/// ones first so the file itself wins.
+/// ones first so the file itself wins. `base` is where the file sits relative to the
+/// imported theme, so an include is read next to the file that names it.
 fn collect(
     text: &str,
     read: &dyn Fn(&str) -> Option<String>,
+    base: &str,
     depth: usize,
     colors: &mut Map<String, Value>,
     rules: &mut Vec<Rule>,
@@ -183,8 +210,9 @@ fn collect(
         return Err(ThemeError::new("not a VS Code theme: the file is no object"));
     };
     if let Some(include) = file.get("include").and_then(Value::as_str) {
-        let included = read(include).ok_or_else(|| ThemeError::new(format!("the included theme {include} is not read")))?;
-        collect(&included, read, depth + 1, colors, rules, kind, label)?;
+        let include = resolve_path(base, include);
+        let included = read(&include).ok_or_else(|| ThemeError::new(format!("the included theme {include} is not read")))?;
+        collect(&included, read, &include, depth + 1, colors, rules, kind, label)?;
     }
     if let Some(Value::Object(own)) = file.get("colors") {
         for (key, value) in own {
@@ -196,7 +224,8 @@ fn collect(
         Some(Value::String(path)) => {
             // A file of rules: a list, or an object with its own `tokenColors`. A
             // TextMate theme (plist) cannot be read here.
-            if let Some(text) = read(path)
+            let path = resolve_path(base, path);
+            if let Some(text) = read(&path)
                 && let Ok(value) = serde_json::from_str::<Value>(&strip_jsonc(&text))
             {
                 match value {
@@ -310,6 +339,8 @@ fn read_color(text: &str) -> Option<String> {
 
 /// JSON with comments and trailing commas, as VS Code writes its files, made plain JSON.
 fn strip_jsonc(text: &str) -> String {
+    // An editor on Windows may save the file with a byte order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_string = false;
@@ -428,7 +459,7 @@ mod tests {
         let base = r##"{"colors": {"editor.background": "#fdfdfd", "editor.foreground": "#222222"},
             "tokenColors": [{"scope": "comment", "settings": {"foreground": "#008000"}}]}"##;
         let theme = r##"{"include": "./base.json", "colors": {"editor.foreground": "#111111"}}"##;
-        let read = |path: &str| (path == "./base.json").then(|| base.to_owned());
+        let read = |path: &str| (path == "base.json").then(|| base.to_owned());
         let file = from_vscode(theme, "My light", &read).unwrap();
         assert_eq!(file.name, "My light", "the file has no name of its own");
         assert!(!file.dark, "a light background");
@@ -436,6 +467,38 @@ mod tests {
         assert_eq!(file.syntax.get("code"), Some(&"#111111".to_owned()), "the file wins over its include");
         assert_eq!(file.syntax.get("comment"), Some(&"#008000".to_owned()));
         assert!(from_vscode(r#"{"include": "missing.json"}"#, "x", &read).is_err());
+    }
+
+    #[test]
+    fn an_include_is_read_next_to_the_file_that_names_it() {
+        let theme = r##"{"include": "./themes/base.json"}"##;
+        let base = r##"{"include": "./syntax.json", "colors": {"editor.background": "#202020"}, "tokenColors": "./rules.json"}"##;
+        let syntax = r##"{"tokenColors": [{"scope": "keyword", "settings": {"foreground": "#ff0000"}}]}"##;
+        let rules = r##"[{"scope": "comment", "settings": {"foreground": "#008000"}}]"##;
+        let read = |path: &str| match path {
+            "themes/base.json" => Some(base.to_owned()),
+            "themes/syntax.json" => Some(syntax.to_owned()),
+            "themes/rules.json" => Some(rules.to_owned()),
+            _ => None,
+        };
+        let file = from_vscode(theme, "x", &read).unwrap();
+        assert_eq!(file.syntax.get("keyword"), Some(&"#ff0000".to_owned()), "an include of the included file");
+        assert_eq!(file.syntax.get("comment"), Some(&"#008000".to_owned()), "its file of rules");
+    }
+
+    #[test]
+    fn a_path_is_resolved_against_the_file_that_names_it() {
+        assert_eq!(resolve_path("", "./themes/base.json"), "themes/base.json");
+        assert_eq!(resolve_path("themes/base.json", "./syntax.json"), "themes/syntax.json");
+        assert_eq!(resolve_path("themes/base.json", "../rules.json"), "rules.json");
+        assert_eq!(resolve_path("themes/deep/base.json", "../../rules.json"), "rules.json");
+        assert_eq!(resolve_path("themes/base.json", "C:/themes/rules.json"), "C:/themes/rules.json");
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_json_is_read() {
+        let text = "\u{feff}{\"name\": \"A\", \"colors\": {\"editor.background\": \"#111111\"}}";
+        assert!(from_vscode(text, "x", &no_files).is_ok());
     }
 
     #[test]

@@ -29,9 +29,21 @@ pub struct Extension {
     pub toggleable: bool,
 }
 
+/// The key of the name the panel gives the scope an extension is configured in, `None`
+/// for a scope without a translation.
+pub fn scope_key(scope: &str) -> Option<&'static str> {
+    match scope {
+        "user" => Some("ext.scope_user"),
+        "project" => Some("ext.scope_project"),
+        "local" => Some("ext.scope_local"),
+        _ => None,
+    }
+}
+
 fn read_json(env: &dyn Environment, path: &str) -> Option<Value> {
     let bytes = env.read(path, ReadRange::All).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    // An editor on Windows may save the file with a byte order mark.
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()
 }
 
 fn server_detail(server: &Value) -> String {
@@ -75,29 +87,84 @@ fn strings(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The segments of a TOML table name after `[mcp_servers.`: a quoted key may hold a dot
+/// (`"my.server"` or `'my.server'` is one name), while a bare dot starts the table of a
+/// server (`docs.env` is the nested table of `docs`).
+fn table_segments(rest: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ']' => break,
+            '.' | ' ' | '\t' => {
+                chars.next();
+            }
+            '"' => {
+                chars.next();
+                let mut name = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            if let Some(escaped) = chars.next() {
+                                name.push(escaped);
+                            }
+                        }
+                        '"' => break,
+                        other => name.push(other),
+                    }
+                }
+                segments.push(name);
+            }
+            '\'' => {
+                // A literal key: no escapes, up to the next quote.
+                chars.next();
+                segments.push(chars.by_ref().take_while(|&c| c != '\'').collect());
+            }
+            _ => {
+                let mut name = String::new();
+                while let Some(&c) = chars.peek() {
+                    if matches!(c, '.' | ']' | ' ' | '\t') {
+                        break;
+                    }
+                    name.push(c);
+                    chars.next();
+                }
+                segments.push(name);
+            }
+        }
+    }
+    segments
+}
+
 /// Server names of `[mcp_servers.NAME]` tables in the TOML of Codex, with `enabled`.
 fn codex_servers(toml: &str) -> Vec<Extension> {
     let mut out: Vec<Extension> = Vec::new();
+    let mut current: Option<usize> = None;
     for line in toml.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("[mcp_servers.") {
-            let name = rest.trim_end_matches(']').trim_matches('"');
-            if !name.contains('.') {
-                out.push(Extension {
-                    kind: ExtensionKind::Mcp,
-                    name: name.to_owned(),
-                    scope: "user",
-                    enabled: true,
-                    detail: String::new(),
-                    toggleable: false,
-                });
-            }
+            current = match table_segments(rest).split_first() {
+                Some((name, [])) => {
+                    out.push(Extension {
+                        kind: ExtensionKind::Mcp,
+                        name: name.clone(),
+                        scope: "user",
+                        enabled: true,
+                        detail: String::new(),
+                        toggleable: false,
+                    });
+                    Some(out.len() - 1)
+                }
+                // A nested table (`env`, `tools`…) of a server: its keys are not the server's.
+                _ => None,
+            };
             continue;
         }
         if line.starts_with('[') {
+            current = None;
             continue;
         }
-        let Some(current) = out.last_mut() else { continue };
+        let Some(current) = current.and_then(|ix| out.get_mut(ix)) else { continue };
         if let Some((key, value)) = line.split_once('=') {
             match key.trim() {
                 "enabled" => current.enabled = value.trim() != "false",
@@ -112,6 +179,8 @@ fn codex_servers(toml: &str) -> Vec<Extension> {
 /// The name and description in the front matter of a `SKILL.md`: `name: x` and
 /// `description: y`, a quoted value, or a block (`>` or `|`) on the lines under it.
 fn skill_front(text: &str) -> Option<(String, String)> {
+    // An editor on Windows may save the file with a byte order mark before `---`.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines();
     if lines.next()?.trim() != "---" {
         return None;
@@ -155,7 +224,8 @@ pub fn list(env: &dyn Environment, harness: &HarnessKind, cwd: Option<&str>) -> 
     let mut out = Vec::new();
     match harness {
         HarnessKind::Claude => {
-            let global = read_json(env, &env.join(&home, ".claude.json"));
+            let claude = history::claude_config_dir(env, &home);
+            let global = read_json(env, &history::claude_global_config(env, &home));
             let project = cwd.and_then(|cwd| {
                 global.as_ref()?.get("projects")?.as_object()?.iter().find_map(|(path, value)| {
                     (path.replace('\\', "/").eq_ignore_ascii_case(&cwd.replace('\\', "/"))).then(|| value.clone())
@@ -169,7 +239,7 @@ pub fn list(env: &dyn Environment, harness: &HarnessKind, cwd: Option<&str>) -> 
                 let file = read_json(env, &env.join(cwd, ".mcp.json"));
                 servers_of(file.as_ref().and_then(|f| f.get("mcpServers")), "project", &disabled_json, &mut out);
             }
-            let settings = read_json(env, &env.join(&env.join(&home, ".claude"), "settings.json"));
+            let settings = read_json(env, &env.join(&claude, "settings.json"));
             if let Some(plugins) = settings.as_ref().and_then(|s| s.get("enabledPlugins")).and_then(Value::as_object) {
                 for (name, enabled) in plugins {
                     out.push(Extension {
@@ -194,7 +264,7 @@ pub fn list(env: &dyn Environment, harness: &HarnessKind, cwd: Option<&str>) -> 
             .filter_map(|layer| overrides(layer.as_ref()))
             .collect();
             let off = |name: &str| layers.iter().find_map(|layer| layer.get(name).and_then(Value::as_str)) == Some("off");
-            skills_in(env, &env.join(&env.join(&home, ".claude"), "skills"), "user", &off, &mut out);
+            skills_in(env, &env.join(&claude, "skills"), "user", &off, &mut out);
             if let Some(cwd) = cwd {
                 skills_in(env, &env.join(&env.join(cwd, ".claude"), "skills"), "project", &off, &mut out);
             }
@@ -237,7 +307,8 @@ fn edit_settings(path: &std::path::Path, create: bool, change: impl FnOnce(&mut 
         Err(error) => return Err(error),
     };
     let mut settings: Value = match &text {
-        Some(text) => serde_json::from_str(text).map_err(io::Error::other)?,
+        // An editor on Windows may save the file with a byte order mark.
+        Some(text) => serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text)).map_err(io::Error::other)?,
         None => Value::Object(Default::default()),
     };
     let object = settings.as_object_mut().ok_or_else(|| io::Error::other("settings are not an object"))?;
@@ -269,41 +340,212 @@ fn object_at<'a>(settings: &'a mut serde_json::Map<String, Value>, key: &str) ->
         .ok_or_else(|| io::Error::other(format!("{key} is not an object")))
 }
 
-/// Switches a Claude Code plugin in `~/.claude/settings.json`, on this computer only.
-pub fn set_claude_plugin(home: &str, name: &str, enabled: bool) -> io::Result<()> {
-    let path = std::path::Path::new(home).join(".claude").join("settings.json");
+/// Switches a Claude Code plugin in the user's settings of `claude` (its config folder), on
+/// this computer only.
+pub fn set_claude_plugin(claude: &str, name: &str, enabled: bool) -> io::Result<()> {
+    let path = std::path::Path::new(claude).join("settings.json");
     edit_settings(&path, false, |settings| {
         object_at(settings, "enabledPlugins")?.insert(name.to_owned(), Value::Bool(enabled));
         Ok(true)
     })
 }
 
-/// Switches a skill of Claude Code with `skillOverrides`, on this computer only, where Claude
-/// Code's own docs put it: `"off"` in `~/.claude/settings.json` for a skill of
-/// `~/.claude/skills`, in the project's `.claude/settings.local.json` for a project skill.
-/// Turned on, the `"off"` goes from both files (Claude Code's `/skills` writes the local one
-/// for any skill).
-pub fn set_claude_skill(home: &str, cwd: Option<&str>, scope: &str, name: &str, enabled: bool) -> io::Result<()> {
-    let user = std::path::Path::new(home).join(".claude").join("settings.json");
-    let local = cwd.map(|cwd| std::path::Path::new(cwd).join(".claude").join("settings.local.json"));
-    if !enabled {
-        let path = match (scope, &local) {
-            ("project", Some(local)) => local.clone(),
-            _ => user,
-        };
-        return edit_settings(&path, true, |settings| {
-            object_at(settings, "skillOverrides")?.insert(name.to_owned(), Value::String("off".into()));
-            Ok(true)
-        });
-    }
-    for path in std::iter::once(user).chain(local) {
-        if !path.exists() {
-            continue;
+/// A Claude Code settings file a skill's `skillOverrides` can be in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillLayer {
+    /// The user's `~/.claude/settings.json`.
+    User,
+    /// The project's `.claude/settings.local.json`, kept on this computer.
+    Local,
+    /// The project's `.claude/settings.json`, usually shared with others through git.
+    Shared,
+}
+
+/// What Bowyer does when a switch of a skill has to change the project's shared
+/// `.claude/settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedSettings {
+    /// Asks the user in the window first.
+    Ask,
+    /// Changes the shared file without asking.
+    Always,
+    /// Leaves the shared file as it is.
+    Never,
+}
+
+impl SharedSettings {
+    pub const ALL: [SharedSettings; 3] = [Self::Ask, Self::Always, Self::Never];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Always => "always",
+            Self::Never => "never",
         }
-        edit_settings(&path, false, |settings| {
-            let Some(overrides) = settings.get_mut("skillOverrides").and_then(Value::as_object_mut) else { return Ok(false) };
-            Ok(overrides.get(name).and_then(Value::as_str) == Some("off") && overrides.remove(name).is_some())
-        })?;
+    }
+
+    /// The setting the window keeps, `Ask` by default.
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("always") => Self::Always,
+            Some("never") => Self::Never,
+            _ => Self::Ask,
+        }
+    }
+
+    /// The key of the name of this value in the settings page.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Ask => "settings.shared_skill_ask",
+            Self::Always => "settings.shared_skill_always",
+            Self::Never => "settings.shared_skill_never",
+        }
+    }
+}
+
+/// One change a switch of a skill makes to a settings file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillChange {
+    /// Removes `"off"` for the skill.
+    Remove(SkillLayer),
+    /// Writes `"off"` for the skill.
+    Off(SkillLayer),
+}
+
+impl SkillChange {
+    /// The settings file this change goes to.
+    pub fn layer(self) -> SkillLayer {
+        match self {
+            Self::Remove(layer) | Self::Off(layer) => layer,
+        }
+    }
+}
+
+/// The `skillOverrides` value of a skill in each settings file, `None` where no file names it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillLayers {
+    pub user: Option<String>,
+    pub local: Option<String>,
+    pub shared: Option<String>,
+}
+
+impl SkillLayers {
+    fn of(&self, layer: SkillLayer) -> Option<&str> {
+        match layer {
+            SkillLayer::User => self.user.as_deref(),
+            SkillLayer::Local => self.local.as_deref(),
+            SkillLayer::Shared => self.shared.as_deref(),
+        }
+    }
+}
+
+/// What a switch of a skill changes and what it leaves to the user.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillPlan {
+    /// The changes made now.
+    pub changes: Vec<SkillChange>,
+    /// The change of the project's shared settings to ask the user about.
+    pub ask: Option<SkillChange>,
+    /// The shared settings keep the skill as it is, so it does not switch as asked.
+    pub blocked: bool,
+}
+
+/// The files a switch of a skill changes. Turned on, the `"off"` goes from every file that
+/// has it, the project's shared one being the change to ask about. Turned off, `"off"` is
+/// written where Claude Code's `/skills` writes it: the project's local file for a project
+/// skill, the user's file for a user skill, and the local file too when a project file names
+/// the skill otherwise. The local file is above the shared one, so turning off never needs the
+/// shared file.
+fn skill_changes(layers: &SkillLayers, scope: &str, enabled: bool) -> (Vec<SkillChange>, Option<SkillChange>) {
+    if enabled {
+        let changes = [SkillLayer::User, SkillLayer::Local]
+            .into_iter()
+            .filter(|layer| layers.of(*layer) == Some("off"))
+            .map(SkillChange::Remove)
+            .collect();
+        let shared = (layers.shared.as_deref() == Some("off")).then_some(SkillChange::Remove(SkillLayer::Shared));
+        return (changes, shared);
+    }
+    if scope == "project" {
+        return (vec![SkillChange::Off(SkillLayer::Local)], None);
+    }
+    let mut changes = vec![SkillChange::Off(SkillLayer::User)];
+    // A value in a project file is above the user's file and would keep the skill on here.
+    if layers.local.is_some() || layers.shared.as_deref().is_some_and(|value| value != "off") {
+        changes.push(SkillChange::Off(SkillLayer::Local));
+    }
+    (changes, None)
+}
+
+/// Decides which settings files a switch of a skill changes, and whether the user is asked
+/// about the project's shared one.
+pub fn skill_plan(layers: &SkillLayers, scope: &str, enabled: bool, shared: SharedSettings) -> SkillPlan {
+    let (mut changes, needed) = skill_changes(layers, scope, enabled);
+    let (ask, blocked) = match (needed, shared) {
+        (Some(change), SharedSettings::Ask) => (Some(change), false),
+        (Some(_), SharedSettings::Never) => (None, true),
+        (Some(change), SharedSettings::Always) => {
+            changes.push(change);
+            (None, false)
+        }
+        (None, _) => (None, false),
+    };
+    SkillPlan { changes, ask, blocked }
+}
+
+/// The path of a settings file of a project, `None` without a project folder.
+fn project_settings(cwd: Option<&str>, file: &str) -> Option<std::path::PathBuf> {
+    cwd.map(|cwd| std::path::Path::new(cwd).join(".claude").join(file))
+}
+
+/// The `skillOverrides` value of a skill in a settings file of this computer.
+fn skill_override(path: Option<&std::path::Path>, name: &str) -> Option<String> {
+    let bytes = std::fs::read(path?).ok()?;
+    // An editor on Windows may save the file with a byte order mark.
+    let settings: Value = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()?;
+    Some(settings.get("skillOverrides")?.get(name)?.as_str()?.to_owned())
+}
+
+/// Reads the `skillOverrides` of a skill from the three settings files of a project, on this
+/// computer only.
+pub fn claude_skill_layers(claude: &str, cwd: Option<&str>, name: &str) -> SkillLayers {
+    let user = std::path::Path::new(claude).join("settings.json");
+    let local = project_settings(cwd, "settings.local.json");
+    let shared = project_settings(cwd, "settings.json");
+    SkillLayers {
+        user: skill_override(Some(&user), name),
+        local: skill_override(local.as_deref(), name),
+        shared: skill_override(shared.as_deref(), name),
+    }
+}
+
+/// Applies the changes of a plan on this computer, each file the careful way of
+/// [`edit_settings`], with its backup.
+pub fn apply_claude_skill(claude: &str, cwd: Option<&str>, name: &str, changes: &[SkillChange]) -> io::Result<()> {
+    for change in changes {
+        let path = match change.layer() {
+            SkillLayer::User => Some(std::path::Path::new(claude).join("settings.json")),
+            SkillLayer::Local => project_settings(cwd, "settings.local.json"),
+            SkillLayer::Shared => project_settings(cwd, "settings.json"),
+        };
+        let Some(path) = path else { continue };
+        match change {
+            SkillChange::Off(_) => {
+                edit_settings(&path, true, |settings| {
+                    object_at(settings, "skillOverrides")?.insert(name.to_owned(), Value::String("off".into()));
+                    Ok(true)
+                })?;
+            }
+            SkillChange::Remove(_) => {
+                if !path.exists() {
+                    continue;
+                }
+                edit_settings(&path, false, |settings| {
+                    let Some(overrides) = settings.get_mut("skillOverrides").and_then(Value::as_object_mut) else { return Ok(false) };
+                    Ok(overrides.get(name).and_then(Value::as_str) == Some("off") && overrides.remove(name).is_some())
+                })?;
+            }
+        }
     }
     Ok(())
 }
@@ -311,6 +553,8 @@ pub fn set_claude_skill(home: &str, cwd: Option<&str>, scope: &str, name: &str, 
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
+
+    use super::*;
 
     /// A skill goes off where Claude Code looks for it and comes back on from every file;
     /// the user's own file is kept once.
@@ -324,21 +568,217 @@ mod tests {
         let user = home.join(".claude").join("settings.json");
         std::fs::write(&user, "{\"theme\": \"dark\"}").unwrap();
         let read = |path: &std::path::Path| serde_json::from_str::<Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let (home_s, project_s) = (home.to_str().unwrap(), project.to_str().unwrap());
+        let claude_dir = home.join(".claude").to_string_lossy().into_owned();
+        let (home_s, project_s) = (claude_dir.as_str(), project.to_str().unwrap());
+        let switch = |scope: &str, name: &str, enabled: bool| {
+            let layers = super::claude_skill_layers(home_s, Some(project_s), name);
+            let plan = super::skill_plan(&layers, scope, enabled, super::SharedSettings::Always);
+            super::apply_claude_skill(home_s, Some(project_s), name, &plan.changes).unwrap();
+        };
 
-        super::set_claude_skill(home_s, Some(project_s), "user", "shop", false).unwrap();
+        switch("user", "shop", false);
         assert_eq!(read(&user)["skillOverrides"]["shop"], "off");
         assert_eq!(read(&user)["theme"], "dark");
         assert!(home.join(".claude").join("settings.json.bowyer-backup").exists());
 
-        super::set_claude_skill(home_s, Some(project_s), "project", "notes", false).unwrap();
+        switch("project", "notes", false);
         let local = project.join(".claude").join("settings.local.json");
         assert_eq!(read(&local)["skillOverrides"]["notes"], "off");
 
-        super::set_claude_skill(home_s, Some(project_s), "user", "shop", true).unwrap();
+        switch("user", "shop", true);
         assert!(read(&user)["skillOverrides"].get("shop").is_none());
-        super::set_claude_skill(home_s, Some(project_s), "project", "notes", true).unwrap();
+        switch("project", "notes", true);
         assert!(read(&local)["skillOverrides"].get("notes").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn layers(user: Option<&str>, local: Option<&str>, shared: Option<&str>) -> SkillLayers {
+        SkillLayers {
+            user: user.map(str::to_owned),
+            local: local.map(str::to_owned),
+            shared: shared.map(str::to_owned),
+        }
+    }
+
+    /// Turning a skill on clears `"off"` where it is, and the shared file only as far as the
+    /// setting lets it.
+    #[test]
+    fn a_skill_turns_on_from_every_file_that_switches_it_off() {
+        use super::SharedSettings::{Always, Ask, Never};
+        use super::SkillChange::Remove;
+        use super::SkillLayer::{Local, Shared, User};
+
+        assert_eq!(skill_plan(&layers(Some("off"), None, None), "user", true, Always).changes, vec![Remove(User)]);
+        assert_eq!(skill_plan(&layers(None, Some("off"), None), "project", true, Always).changes, vec![Remove(Local)]);
+        let all = skill_plan(&layers(Some("off"), Some("off"), Some("off")), "project", true, Always);
+        assert_eq!(all.changes, vec![Remove(User), Remove(Local), Remove(Shared)]);
+        assert!(all.ask.is_none() && !all.blocked);
+
+        let only_shared = layers(None, None, Some("off"));
+        let ask = skill_plan(&only_shared, "project", true, Ask);
+        assert!(ask.changes.is_empty());
+        assert_eq!(ask.ask, Some(Remove(Shared)));
+        assert!(!ask.blocked);
+        let never = skill_plan(&only_shared, "project", true, Never);
+        assert!(never.changes.is_empty() && never.ask.is_none());
+        assert!(never.blocked, "the shared file keeps it off");
+
+        // Another value of the shared file is not an "off" to take away.
+        assert_eq!(skill_plan(&layers(None, None, Some("on")), "project", true, Always).changes, Vec::new());
+    }
+
+    /// Turning a skill off writes where Claude Code looks for it, and into the project's local
+    /// file where a project file would keep it on; the shared file is never needed.
+    #[test]
+    fn a_skill_turns_off_without_the_shared_file() {
+        use super::SkillChange::Off;
+        use super::SkillLayer::{Local, User};
+
+        for setting in SharedSettings::ALL {
+            // A project skill is switched off in the project's local file, whatever is shared.
+            let project = skill_plan(&layers(None, None, Some("on")), "project", false, setting);
+            assert_eq!(project, SkillPlan { changes: vec![Off(Local)], ask: None, blocked: false });
+            // A user skill only the user's file could name goes off there.
+            assert_eq!(skill_plan(&layers(None, None, None), "user", false, setting).changes, vec![Off(User)]);
+            assert_eq!(skill_plan(&layers(None, None, Some("off")), "user", false, setting).changes, vec![Off(User)]);
+            // A project file switching it on is outweighed by the local file, not edited.
+            let shared_on = skill_plan(&layers(None, None, Some("on")), "user", false, setting);
+            assert_eq!(shared_on, SkillPlan { changes: vec![Off(User), Off(Local)], ask: None, blocked: false });
+            let local_on = skill_plan(&layers(None, Some("on"), None), "user", false, setting);
+            assert_eq!(local_on.changes, vec![Off(User), Off(Local)]);
+        }
+    }
+
+    /// Whether a skill is off by the files, the way the panel and Claude Code read them: the
+    /// project's local file over its shared one over the user's.
+    fn off_by(layers: &SkillLayers) -> bool {
+        layers.local.as_deref().or(layers.shared.as_deref()).or(layers.user.as_deref()) == Some("off")
+    }
+
+    /// The files after a plan's changes.
+    fn after(layers: &SkillLayers, changes: &[SkillChange]) -> SkillLayers {
+        let mut out = layers.clone();
+        for change in changes {
+            let slot = match change.layer() {
+                SkillLayer::User => &mut out.user,
+                SkillLayer::Local => &mut out.local,
+                SkillLayer::Shared => &mut out.shared,
+            };
+            match change {
+                SkillChange::Off(_) => *slot = Some("off".to_owned()),
+                SkillChange::Remove(_) if slot.as_deref() == Some("off") => *slot = None,
+                SkillChange::Remove(_) => {}
+            }
+        }
+        out
+    }
+
+    /// For every mix of the three files, both scopes and every value of the setting, a switch
+    /// ends where it was asked to, except where the shared file is left switching it off; the
+    /// shared file is asked about only with Ask, and changes only with Always.
+    #[test]
+    fn every_switch_ends_as_asked_or_says_why_not() {
+        let values = [None, Some("off"), Some("on")];
+        for user in values {
+            for local in values {
+                for shared in values {
+                    let files = layers(user, local, shared);
+                    let enabled = off_by(&files);
+                    for scope in ["user", "project"] {
+                        for setting in SharedSettings::ALL {
+                            let plan = skill_plan(&files, scope, enabled, setting);
+                            let case = format!("{files:?} {scope} {setting:?}");
+                            let touches_shared = |changes: &[SkillChange]| changes.iter().any(|change| change.layer() == SkillLayer::Shared);
+                            assert_eq!(touches_shared(&plan.changes), setting == SharedSettings::Always && plan.ask.is_none() && enabled && shared == Some("off"), "{case}");
+                            assert_eq!(plan.ask.is_some(), setting == SharedSettings::Ask && enabled && shared == Some("off"), "{case}");
+                            assert_eq!(plan.blocked, setting == SharedSettings::Never && enabled && shared == Some("off"), "{case}");
+                            let end = after(&files, &plan.changes);
+                            if plan.blocked || plan.ask.is_some() {
+                                assert!(off_by(&end), "{case}: the shared file keeps it off");
+                                // Answering "Change it" finishes the switch.
+                                let answered = skill_plan(&files, scope, enabled, SharedSettings::Always);
+                                assert!(!off_by(&after(&files, &answered.changes)), "{case}");
+                            } else {
+                                assert_eq!(off_by(&end), !enabled, "{case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The setting is read as one of its three values, the default included.
+    #[test]
+    fn the_shared_settings_setting_has_three_values() {
+        assert_eq!(SharedSettings::from_setting(None), SharedSettings::Ask);
+        assert_eq!(SharedSettings::from_setting(Some("ask")), SharedSettings::Ask);
+        assert_eq!(SharedSettings::from_setting(Some("always")), SharedSettings::Always);
+        assert_eq!(SharedSettings::from_setting(Some("never")), SharedSettings::Never);
+        assert_eq!(SharedSettings::from_setting(Some("else")), SharedSettings::Ask);
+        assert_eq!(SharedSettings::ALL.map(SharedSettings::id), ["ask", "always", "never"]);
+    }
+
+    /// The shared settings file changes only when the plan holds its change; the other files
+    /// keep every other key and their first backup.
+    #[test]
+    fn the_shared_settings_change_only_when_the_plan_says_so() {
+        let root = std::env::temp_dir().join(format!("bowyer-skill-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, project) = (root.join("home"), root.join("project"));
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        let shared = project.join(".claude").join("settings.json");
+        std::fs::write(&shared, "{\"model\": \"opus\", \"skillOverrides\": {\"shop\": \"off\"}}").unwrap();
+        let read = |path: &std::path::Path| serde_json::from_str::<Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let claude_dir = home.join(".claude").to_string_lossy().into_owned();
+        let (home_s, project_s) = (claude_dir.as_str(), project.to_str().unwrap());
+
+        let layers = super::claude_skill_layers(home_s, Some(project_s), "shop");
+        let ask = super::skill_plan(&layers, "project", true, super::SharedSettings::Ask);
+        super::apply_claude_skill(home_s, Some(project_s), "shop", &ask.changes).unwrap();
+        assert_eq!(read(&shared)["skillOverrides"]["shop"], "off", "not without the user's answer");
+
+        let always = super::skill_plan(&layers, "project", true, super::SharedSettings::Always);
+        super::apply_claude_skill(home_s, Some(project_s), "shop", &always.changes).unwrap();
+        assert!(read(&shared)["skillOverrides"].get("shop").is_none());
+        assert_eq!(read(&shared)["model"], "opus");
+        assert!(project.join(".claude").join("settings.json.bowyer-backup").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A user skill the project's shared file switches on goes off through the local file,
+    /// the shared file staying byte for byte as it was, and comes back on.
+    #[test]
+    fn turning_off_leaves_the_shared_settings_as_they_are() {
+        let root = std::env::temp_dir().join(format!("bowyer-skill-shared-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, project) = (root.join("home"), root.join("project"));
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        let shared = project.join(".claude").join("settings.json");
+        let text = "{\"skillOverrides\": {\"shop\": \"on\"}, \"model\": \"opus\"}";
+        std::fs::write(&shared, text).unwrap();
+        let claude_dir = home.join(".claude").to_string_lossy().into_owned();
+        let (home_s, project_s) = (claude_dir.as_str(), project.to_str().unwrap());
+        let switch = |enabled: bool| {
+            let layers = super::claude_skill_layers(home_s, Some(project_s), "shop");
+            let plan = super::skill_plan(&layers, "user", enabled, super::SharedSettings::Ask);
+            assert!(plan.ask.is_none() && !plan.blocked);
+            super::apply_claude_skill(home_s, Some(project_s), "shop", &plan.changes).unwrap();
+            super::claude_skill_layers(home_s, Some(project_s), "shop")
+        };
+
+        let off = switch(false);
+        assert_eq!(off.local.as_deref(), Some("off"));
+        assert_eq!(off.user.as_deref(), Some("off"));
+        assert!(off_by(&off));
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), text);
+        assert!(!project.join(".claude").join("settings.json.bowyer-backup").exists());
+
+        let on = switch(true);
+        assert!(!off_by(&on));
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), text);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -348,18 +788,59 @@ mod tests {
         assert_eq!(super::skill_front(plain), Some(("shop".into(), "Find the best price. Use for buying.".into())));
         let folded = "---\nname: \"notes\"\ndescription: >\n  Keeps notes\n  of the day.\nlicense: MIT\n---\n";
         assert_eq!(super::skill_front(folded), Some(("notes".into(), "Keeps notes of the day.".into())));
+        let with_bom = "\u{feff}---\nname: shop\ndescription: Find the best price.\n---\n";
+        assert_eq!(super::skill_front(with_bom), Some(("shop".into(), "Find the best price.".into())));
         assert_eq!(super::skill_front("# No front matter"), None);
     }
 
-    use super::*;
+    /// The scope the panel shows is translated, and a scope it does not know stays as it is.
+    #[test]
+    fn a_scope_is_shown_by_its_translated_name() {
+        assert_eq!(super::scope_key("user"), Some("ext.scope_user"));
+        assert_eq!(super::scope_key("project"), Some("ext.scope_project"));
+        assert_eq!(super::scope_key("local"), Some("ext.scope_local"));
+        assert_eq!(super::scope_key("elsewhere"), None);
+        for scope in ["user", "project", "local"] {
+            assert_ne!(crate::i18n::t(super::scope_key(scope).unwrap()), "?", "{scope}");
+        }
+    }
 
     #[test]
     fn codex_tables_become_servers() {
-        let toml = "model = \"gpt-5\"\n[mcp_servers.docs]\ncommand = \"npx\"\n[mcp_servers.docs.env]\nKEY = \"x\"\n[mcp_servers.off]\nurl = \"http://x\"\nenabled = false\n";
+        let toml = "model = \"gpt-5\"\n[mcp_servers.docs]\ncommand = \"npx\"\n[mcp_servers.docs.env]\nKEY = \"x\"\ncommand = \"nested\"\nenabled = false\n[mcp_servers.\"my.server\"]\nurl = \"http://x\"\n[mcp_servers.\"my.server\".env]\nKEY = \"y\"\n[mcp_servers.off]\nurl = \"http://off\"\nenabled = false\n";
         let servers = codex_servers(toml);
-        assert_eq!(servers.len(), 2);
-        assert_eq!(servers[0].detail, "npx");
-        assert!(!servers[1].enabled);
+        let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+        assert_eq!(names, ["docs", "my.server", "off"], "a quoted name keeps its dot");
+        assert_eq!(servers[0].detail, "npx", "a key of a nested table is not the server's");
+        assert!(servers[0].enabled, "an `enabled` of a nested table leaves the server on");
+        assert_eq!(servers[1].detail, "http://x");
+        assert!(!servers[2].enabled);
+    }
+
+    #[test]
+    fn a_table_name_is_split_around_quoted_keys() {
+        assert_eq!(super::table_segments("\"my.server\"]"), ["my.server"]);
+        assert_eq!(super::table_segments("docs.env]"), ["docs", "env"]);
+        assert_eq!(super::table_segments("\"my.server\".env]"), ["my.server", "env"]);
+        assert_eq!(super::table_segments("plain]"), ["plain"]);
+        assert_eq!(super::table_segments("'my.server'.env]"), ["my.server", "env"]);
+    }
+
+    /// A settings file an editor saved with a byte order mark is read and changed, not
+    /// taken for broken JSON.
+    #[test]
+    fn a_settings_file_with_a_byte_order_mark_is_switched() {
+        let dir = std::env::temp_dir().join(format!("bowyer-ext-bom-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let path = dir.join(".claude/settings.json");
+        std::fs::write(&path, "\u{feff}{\"model\":\"opus\",\"enabledPlugins\":{\"a@m\":true}}").unwrap();
+        set_claude_plugin(&dir.join(".claude").to_string_lossy(), "a@m", false).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["enabledPlugins"]["a@m"], Value::Bool(false));
+        assert_eq!(value["model"], "opus");
+        let env = envs::LocalEnvironment::new();
+        assert!(super::read_json(&env, &path.to_string_lossy()).is_some(), "the list reads it too");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -367,7 +848,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bowyer-ext-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(".claude")).unwrap();
         std::fs::write(dir.join(".claude/settings.json"), r#"{"model":"opus","enabledPlugins":{"a@m":true}}"#).unwrap();
-        set_claude_plugin(&dir.to_string_lossy(), "a@m", false).unwrap();
+        set_claude_plugin(&dir.join(".claude").to_string_lossy(), "a@m", false).unwrap();
         let value: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap()).unwrap();
         assert_eq!(value["enabledPlugins"]["a@m"], Value::Bool(false));
         assert_eq!(value["model"], "opus");

@@ -683,7 +683,9 @@ impl TextField {
             .bytes()
             .filter(|byte| *byte == b'\n')
             .count();
-        let column = self.caret - self.line_start(self.caret);
+        // The column is counted in characters, not bytes: a Cyrillic letter or an emoji
+        // takes several bytes, and a byte column would land inside a word on another line.
+        let column = self.text[self.line_start(self.caret)..self.caret].chars().count();
         let target_line = line as isize + step;
         if target_line < 0 {
             return;
@@ -696,9 +698,9 @@ impl TextField {
             }
         }
         let end = self.line_end(start);
-        let mut to = start + column.min(end - start);
-        while to > start && !self.text.is_char_boundary(to) {
-            to -= 1;
+        let mut to = start;
+        for _ in 0..column.min(self.text[start..end].chars().count()) {
+            to += self.text[to..].chars().next().map_or(0, char::len_utf8);
         }
         self.move_to(to, shift);
     }
@@ -1468,6 +1470,22 @@ mod tests {
         field.input_mark(None, "に", None, true);
         field.set_caret(0);
         assert!(!field.composing());
+    }
+
+    /// Up and Down keep the column of non-ASCII lines: a byte column would land inside a
+    /// Cyrillic letter when the line above is shorter.
+    #[test]
+    fn up_and_down_keep_the_column_of_non_ascii_lines() {
+        let mut field = TextField::from_text("Привет\nworld\nЕщё");
+        field.set_caret(12);
+        assert!(field.key(&press("down", None, Modifiers::default()), true));
+        assert_eq!(field.caret(), 18, "the end of the shorter line");
+        assert!(field.key(&press("up", None, Modifiers::default()), true));
+        assert_eq!(field.caret(), 10, "five characters into the first line, not five bytes");
+        assert!(field.key(&press("down", None, Modifiers::default()), true));
+        assert_eq!(field.caret(), 18);
+        assert!(field.key(&press("down", None, Modifiers::default()), true));
+        assert_eq!(field.caret(), 25, "the end of the last line");
     }
 
     #[test]

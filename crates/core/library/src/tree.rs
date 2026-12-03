@@ -213,6 +213,21 @@ fn started_by<'a>(summary: &SessionSummary, in_roots: &HashMap<(String, String),
         .copied()
 }
 
+/// The shown sessions of each repository by host and folder: those a session in one of
+/// its worktrees may hang under (see [`started_by`]).
+fn repository_sessions<'a>(visible: &[&'a SessionSummary]) -> HashMap<(String, String), Vec<&'a SessionSummary>> {
+    let mut in_roots: HashMap<(String, String), Vec<&SessionSummary>> = HashMap::new();
+    for &summary in visible {
+        if let Some(cwd) = summary.cwd.as_deref()
+            && project_root(cwd).1.is_none()
+            && summary.parent.is_none()
+        {
+            in_roots.entry((summary.key.env.0.clone(), folder_key(cwd))).or_default().push(summary);
+        }
+    }
+    in_roots
+}
+
 /// Cuts long lists of rows to [`SHOWN_ROWS`] and a "Show more" row, except where the user
 /// asked for all of them.
 fn cut_long_lists(nodes: &mut [TreeNode], show_all: &HashSet<String>) {
@@ -324,22 +339,39 @@ pub fn link_started(summaries: &[SessionSummary], started: &[(SessionKey, String
 /// The id of the group of pinned sessions, always first.
 pub const PINNED_GROUP: &str = "pinned";
 
+/// The name of the group of sessions without a folder, which the window translates.
+pub const NO_FOLDER: &str = "No folder";
+
 /// The id of the group of the sessions at work last, under the pinned ones.
 pub const RECENT_GROUP: &str = "recent";
 
 /// The `count` sessions at work last, newest first, as a group to put under the pinned
 /// one: a quick way back to them, while each stays in its place in the tree too. Pinned
 /// and hidden sessions are not in it, nor a session that hangs under another (an agent of
-/// it, a fork). Its rows have no children; `None` when there is nothing to show.
+/// it, a fork, a session in a worktree started by it). Its rows have no children; `None`
+/// when there is nothing to show.
 pub fn recent_group(summaries: &[SessionSummary], placements: &HashMap<SessionKey, Placement>, count: usize, collapsed: &HashSet<String>) -> Option<TreeNode> {
     if count == 0 {
         return None;
     }
-    let ids: HashSet<(&model::EnvId, &model::HarnessKind, &str)> = summaries.iter().map(|s| (&s.key.env, &s.key.harness, s.key.id.as_str())).collect();
+    // A session hangs under its parent only while the parent is shown: a hidden parent
+    // leaves its child on its own, where Recent may take it.
+    let visible: Vec<&SessionSummary> = summaries
+        .iter()
+        .filter(|s| !placements.get(&s.key).is_some_and(|p| p.hidden))
+        .collect();
+    let ids: HashSet<(&model::EnvId, &model::HarnessKind, &str)> =
+        visible.iter().map(|s| (&s.key.env, &s.key.harness, s.key.id.as_str())).collect();
+    // A session in a worktree hangs under the session of its repository, as in the tree.
+    let in_roots = repository_sessions(&visible);
     let mut recent: Vec<&SessionSummary> = summaries
         .iter()
         .filter(|s| !placements.get(&s.key).is_some_and(|p| p.pinned || p.hidden))
-        .filter(|s| !s.parent.as_deref().is_some_and(|parent| ids.contains(&(&s.key.env, &s.key.harness, parent))))
+        // A session the user filed in a folder is shown there, not under its parent.
+        .filter(|s| {
+            placements.get(&s.key).is_some_and(|p| p.folder.is_some())
+                || (!s.parent.as_deref().is_some_and(|parent| ids.contains(&(&s.key.env, &s.key.harness, parent))) && started_by(s, &in_roots).is_none())
+        })
         .collect();
     recent.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| b.created_ms.cmp(&a.created_ms)).then_with(|| a.key.cmp(&b.key)));
     recent.truncate(count);
@@ -392,20 +424,13 @@ pub fn build_tree(
     // repository that was at work when they began.
     let ids: HashSet<(&model::EnvId, &model::HarnessKind, &str)> =
         visible.iter().map(|s| (&s.key.env, &s.key.harness, s.key.id.as_str())).collect();
-    let mut in_roots: HashMap<(String, String), Vec<&SessionSummary>> = HashMap::new();
-    for summary in &visible {
-        if let Some(cwd) = summary.cwd.as_deref()
-            && project_root(cwd).1.is_none()
-            && summary.parent.is_none()
-        {
-            in_roots.entry((summary.key.env.0.clone(), folder_key(cwd))).or_default().push(summary);
-        }
-    }
+    let in_roots = repository_sessions(&visible);
     let mut children: HashMap<SessionKey, Vec<&SessionSummary>> = HashMap::new();
     let mut roots: Vec<&SessionSummary> = Vec::new();
     for summary in &visible {
-        // A pinned session is in the group on top, wherever it was: unpinned, it goes back.
-        if placements.get(&summary.key).is_some_and(|p| p.pinned) {
+        // A session the user pinned or filed stays where the user put it, even when its
+        // history names a parent: it is shown from there. Unpinned or unfiled, it goes back.
+        if placements.get(&summary.key).is_some_and(|p| p.pinned || p.folder.is_some()) {
             roots.push(summary);
             continue;
         }
@@ -414,11 +439,33 @@ pub fn build_tree(
                 let parent = SessionKey { env: summary.key.env.clone(), harness: summary.key.harness.clone(), id: parent.clone() };
                 children.entry(parent).or_default().push(summary);
             }
-            // A session the user pinned or filed stays where the user put it.
-            _ => match placements.get(&summary.key).filter(|p| p.pinned || p.folder.is_some()).map_or_else(|| started_by(summary, &in_roots), |_| None) {
+            _ => match started_by(summary, &in_roots) {
                 Some(parent) => children.entry(parent.key.clone()).or_default().push(summary),
                 None => roots.push(summary),
             },
+        }
+    }
+    /// Marks `key` and everything under it as shown.
+    fn reach<'a>(key: &'a SessionKey, children: &HashMap<SessionKey, Vec<&'a SessionSummary>>, seen: &mut HashSet<&'a SessionKey>) {
+        if !seen.insert(key) {
+            return;
+        }
+        if let Some(kids) = children.get(key) {
+            for &kid in kids {
+                reach(&kid.key, children, seen);
+            }
+        }
+    }
+    // A parent chain that names itself or goes in a circle (a malformed history) has no
+    // root to hang from: the first session of each such group starts it, so none is lost.
+    let mut seen: HashSet<&SessionKey> = HashSet::new();
+    for &root in &roots {
+        reach(&root.key, &children, &mut seen);
+    }
+    for &summary in &visible {
+        if !seen.contains(&summary.key) {
+            roots.push(summary);
+            reach(&summary.key, &children, &mut seen);
         }
     }
     /// A session with its children, theirs in turn (an agent's agent, a fork of a fork),
@@ -523,7 +570,7 @@ pub fn build_tree(
                 // A worktree belongs to its repository's group.
                 let cwd = summary.cwd.clone().unwrap_or_default();
                 let root = project_root(&cwd).0.to_owned();
-                let label = if root.is_empty() { "No folder".to_owned() } else { project_label(&root) };
+                let label = if root.is_empty() { NO_FOLDER.to_owned() } else { project_label(&root) };
                 (format!("{}|{}", summary.key.env, folder_key(&root)), label, Some(root).filter(|c| !c.is_empty()))
             }
             // The window names the local environment in the user's language.
@@ -728,6 +775,15 @@ mod tests {
         assert!(recent_group(&summaries, &placements, 3, &closed).unwrap().collapsed);
     }
 
+    /// A session without a working folder is grouped under a name the window translates.
+    #[test]
+    fn a_project_without_a_folder_is_named_for_the_window() {
+        let mut no_folder = summary("a", "No folder", "/w", 1);
+        no_folder.cwd = None;
+        let tree = build_tree(&[no_folder], &[], &HashMap::new(), SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
+        assert_eq!(tree[0].label, NO_FOLDER);
+    }
+
     #[test]
     fn folders_come_first_and_the_rest_groups_by_project() {
         let summaries = vec![
@@ -910,6 +966,54 @@ mod tests {
     }
 
     #[test]
+    fn a_session_filed_in_a_folder_stays_there_even_with_a_parent() {
+        let parent = summary("a", "Parent", "/w", 1);
+        let mut child = summary("b", "Child", "/w", 2);
+        child.parent = Some("a".into());
+        let folders = vec![Folder { id: 1, parent: None, name: "Kept".into(), position: 1.0, collapsed: false }];
+        let mut placements = HashMap::new();
+        placements.insert(child.key.clone(), Placement { folder: Some(1), ..Default::default() });
+        let tree = build_tree(&[parent, child], &folders, &placements, SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
+        assert_eq!(tree[0].label, "Kept");
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].label, "Child");
+        let project = &tree[1];
+        assert_eq!(project.label, "w");
+        assert_eq!(project.children[0].label, "Parent");
+        assert!(project.children[0].children.is_empty(), "the filed session left its parent: {tree:?}");
+        assert_eq!(flatten_visible(&tree).iter().filter(|(_, node)| matches!(node.kind, TreeNodeKind::Session(_))).count(), 2);
+    }
+
+    /// A parent chain that names itself or goes in a circle (a malformed history) has no root
+    /// to hang from: its sessions are shown as roots instead of disappearing.
+    #[test]
+    fn a_session_whose_parent_is_itself_or_a_circle_still_shows() {
+        let mut itself = summary("a", "Itself", "/w", 1);
+        itself.parent = Some("a".into());
+        let mut one = summary("b", "One", "/w", 2);
+        one.parent = Some("c".into());
+        let mut two = summary("c", "Two", "/w", 3);
+        two.parent = Some("b".into());
+        let tree = build_tree(&[itself, one, two], &[], &HashMap::new(), SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
+        fn keys(node: &TreeNode, out: &mut Vec<SessionKey>) {
+            if let TreeNodeKind::Session(key) = &node.kind {
+                out.push(key.clone());
+            }
+            for child in &node.children {
+                keys(child, out);
+            }
+        }
+        let mut found = Vec::new();
+        for node in &tree {
+            keys(node, &mut found);
+        }
+        assert_eq!(found.len(), 3, "every session shows: {tree:?}");
+        found.sort();
+        found.dedup();
+        assert_eq!(found.len(), 3, "and each one once: {tree:?}");
+    }
+
+    #[test]
     fn long_lists_stop_at_a_show_more_row() {
         let summaries: Vec<SessionSummary> = (0..25).map(|i| summary(&format!("s{i}"), &format!("S{i}"), "/w", i)).collect();
         let tree = build_tree(&summaries, &[], &HashMap::new(), SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
@@ -923,6 +1027,69 @@ mod tests {
         // Twelve rows are shown whole: a "Show 2 more" row would save nothing.
         let tree = build_tree(&summaries[..12], &[], &HashMap::new(), SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
         assert_eq!(tree[0].children.len(), 12);
+    }
+
+    /// A hidden parent is not in the tree, so its child stands on its own and may be among
+    /// the recent ones, unlike a session that still hangs under a shown parent.
+    #[test]
+    fn a_session_whose_parent_is_hidden_is_among_the_recent_ones() {
+        let parent = summary("p", "Plan", "/w", 1);
+        let mut child = summary("c", "Task", "/w", 2);
+        child.parent = Some("p".into());
+        let mut placements = HashMap::new();
+        placements.insert(parent.key.clone(), Placement { hidden: true, ..Default::default() });
+        let group = recent_group(&[parent, child], &placements, 5, &HashSet::new()).unwrap();
+        assert_eq!(group.children.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["Task"]);
+    }
+
+    /// A session filed in a folder stands there on its own, not under its parent, so it may
+    /// be among the recent ones too.
+    #[test]
+    fn a_session_filed_away_from_its_parent_is_among_the_recent_ones() {
+        let parent = summary("p", "Plan", "/w", 1);
+        let mut child = summary("c", "Task", "/w", 2);
+        child.parent = Some("p".into());
+        let group = recent_group(&[parent.clone(), child.clone()], &HashMap::new(), 5, &HashSet::new()).unwrap();
+        assert_eq!(group.children.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["Plan"]);
+        let mut placements = HashMap::new();
+        placements.insert(child.key.clone(), Placement { folder: Some(1), ..Default::default() });
+        let group = recent_group(&[parent, child], &placements, 5, &HashSet::new()).unwrap();
+        assert_eq!(group.children.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["Task", "Plan"]);
+    }
+
+    /// A session another one started hangs under it in the tree, so it is not repeated among
+    /// the recent ones: the app passes the linked sessions there too.
+    #[test]
+    fn a_session_started_by_another_is_not_among_the_recent_ones() {
+        let parent = summary("p", "Plan", "/w", 10);
+        let mut child = summary("c", "Task", "/w", 20);
+        child.created_ms = 20;
+        let started = vec![(parent.key.clone(), "Task".to_owned())];
+        let linked = link_started(&[parent, child], &started);
+        assert_eq!(linked[1].parent.as_deref(), Some("p"));
+        let group = recent_group(&linked, &HashMap::new(), 5, &HashSet::new()).unwrap();
+        assert_eq!(group.children.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["Plan"]);
+    }
+
+    /// A worker in a worktree hangs under the session of its repository in the tree, so it
+    /// is not repeated among the recent ones as well; a Bowyer worktree session, which the
+    /// user started, hangs under nobody and stays.
+    #[test]
+    fn a_worker_in_a_worktree_is_not_among_the_recent_ones() {
+        let mut lead = summary("lead", "Plan", "C:/w/ide", 100);
+        lead.created_ms = 10;
+        let mut worker = summary("t1", "T-0001", "C:/w/ide/.claude/worktrees/worker-1", 60);
+        worker.created_ms = 50;
+        let mut late = summary("t2", "T-0002", "C:/w/ide/.claude/worktrees/worker-2", 10_000_000);
+        late.created_ms = 10_000_000;
+        let mut own = summary("b1", "Fix the login", "C:/w/ide/.bowyer-worktrees/task-k3f9", 70);
+        own.created_ms = 65;
+        let summaries = vec![lead, worker, late, own];
+        let tree = build_tree(&summaries, &[], &HashMap::new(), SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
+        assert_eq!(tree[0].children[1].children[0].label, "T-0001", "the worker hangs under the lead");
+        let group = recent_group(&summaries, &HashMap::new(), 5, &HashSet::new()).unwrap();
+        let labels: Vec<&str> = group.children.iter().map(|node| node.label.as_str()).collect();
+        assert_eq!(labels, vec!["T-0002", "Plan", "Fix the login"]);
     }
 
     /// A session found by the search is shown in the tree: its closed group opens and the

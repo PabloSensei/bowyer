@@ -8,6 +8,7 @@ use ui_kit::prelude::*;
 use ui_kit::*;
 
 use super::{MONO, Shell, island, model_presets, switch};
+use crate::extensions;
 use crate::i18n::{self, Lang, t};
 use crate::{launch, tray};
 use library::{Grouping, SortOrder};
@@ -80,7 +81,7 @@ fn find_program(name: &str) -> Option<std::path::PathBuf> {
         vec![String::new()]
     };
     std::env::split_paths(&path)
-        .find_map(|dir| extensions.iter().map(|ext| dir.join(format!("{name}{ext}"))).find(|candidate| candidate.is_file()))
+        .find_map(|dir| extensions.iter().map(|ext| dir.join(format!("{name}{ext}"))).find(|candidate| live::is_executable(candidate)))
         // One its installer put where the window's PATH does not reach: the script a Node
         // shim runs, or the program.
         .or_else(|| live::resolve_program(name).map(|(program, prefix)| prefix.first().map_or(program, std::path::PathBuf::from)))
@@ -164,6 +165,12 @@ impl Shell {
 
     fn set_model(&mut self, harness: &HarnessKind, model: Option<&str>, cx: &mut Context<Self>) {
         let _ = self.lib().set_setting(&format!("model.{}", harness.id()), model.unwrap_or(""));
+        cx.notify();
+    }
+
+    /// Whether a switch of a skill may change the project's shared Claude Code settings.
+    fn set_shared_settings(&mut self, policy: extensions::SharedSettings, cx: &mut Context<Self>) {
+        let _ = self.lib().set_setting("claude.shared_settings", policy.id());
         cx.notify();
     }
 
@@ -442,7 +449,9 @@ impl Shell {
 
     fn settings_harnesses(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let harnesses = super::new_session::HARNESSES;
-        harnesses
+        self.want_versions(&model::EnvId::local(), false, cx);
+        self.watch_missing_harnesses(cx);
+        let mut blocks: Vec<AnyElement> = harnesses
             .into_iter()
             .map(|harness| {
                 let found = find_program(harness_program(&harness));
@@ -487,7 +496,21 @@ impl Shell {
                 }
                 block.into_any_element()
             })
-            .collect()
+            .collect();
+        let shared = extensions::SharedSettings::from_setting(self.lib().setting("claude.shared_settings").as_deref());
+        let values = choices(
+            "shared-settings",
+            extensions::SharedSettings::ALL.into_iter().map(|policy| (t(policy.key()).to_owned(), policy == shared, policy)).collect(),
+            theme,
+            cx,
+            |this, policy, cx| this.set_shared_settings(policy, cx),
+        );
+        blocks.push(
+            group(t("settings.claude"), theme)
+                .child(row(t("settings.shared_skill"), Some(t("settings.shared_skill_hint")), values, theme))
+                .into_any_element(),
+        );
+        blocks
     }
 
     fn settings_hosts(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {

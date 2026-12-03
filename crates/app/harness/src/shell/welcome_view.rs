@@ -20,6 +20,7 @@ impl Shell {
         let theme = *cx.global::<Theme>();
         let local = EnvId::local();
         self.want_versions(&local, false, cx);
+        self.watch_missing_harnesses(cx);
         let found = self.harness_versions.found(&local).cloned();
         let rows = HARNESSES.iter().enumerate().map(|(ix, harness)| {
             let state = found.as_ref().map(|found| found.get(harness));

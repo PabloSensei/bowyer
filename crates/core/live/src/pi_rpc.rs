@@ -205,7 +205,9 @@ pub(crate) fn run_turn(
             let _ = sender.unbounded_send(LiveEvent::Update(turn_of(prompt, started, &messages, &partial)));
         }
     }
-    let _ = sender.unbounded_send(LiveEvent::Update(turn_of(prompt, started, &messages, &Partial::default())));
+    // Pi can settle while the last message has no `message_end` yet (an interrupted turn):
+    // the answer it was writing stays in the turn's last snapshot.
+    let _ = sender.unbounded_send(LiveEvent::Update(turn_of(prompt, started, &messages, &partial)));
     // Closing the input asks Pi to end once its work is written.
     drop(send);
     drop(stdin);
@@ -307,6 +309,31 @@ mod tests {
         assert_eq!(turn.tasks(false)[0].status, model::TaskStatus::Done);
         assert!(matches!(turn.entries[1].blocks.last(), Some(Block::Text { text }) if text == "One folder."));
         assert_eq!(turn.model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    /// An interrupted turn can settle without `message_end` for the message it was writing:
+    /// the text written so far is still in the turn's last snapshot.
+    #[test]
+    fn a_settled_turn_keeps_the_answer_it_was_writing() {
+        let lines = [
+            r#"{"id":"bowyer-prompt","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}"#,
+            r#"{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending","timestamp":1}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Half an answer"}}"#,
+            r#"{"type":"agent_settled","aborted":true}"#,
+        ];
+        let (sender, mut events) = unbounded();
+        let error = run_turn(std::io::sink(), lines.iter().map(|l| l.to_string()), &spec(), &[], &sender);
+        assert_eq!(error, None);
+        drop(sender);
+        let mut last = None;
+        while let Ok(Some(event)) = events.try_next() {
+            if let LiveEvent::Update(turn) = event {
+                last = Some(turn);
+            }
+        }
+        let turn = last.unwrap();
+        let answered = turn.entries.iter().any(|entry| entry.blocks.iter().any(|block| matches!(block, Block::Text { text } if text == "Half an answer")));
+        assert!(answered, "the partial answer stays: {:?}", turn.entries);
     }
 
     #[test]

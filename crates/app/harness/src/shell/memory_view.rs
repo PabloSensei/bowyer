@@ -18,6 +18,12 @@ const DIGEST_LIMIT: usize = 300;
 /// One run at a time.
 static DIGESTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The program a kept command starts: the AppImage itself, not the folder it is mounted in,
+/// which is gone once Bowyer closes.
+fn server_exe(appimage: Option<std::path::PathBuf>, current: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    appimage.filter(|path| !path.as_os_str().is_empty()).or(current).unwrap_or_else(|| std::path::PathBuf::from("bowyer"))
+}
+
 /// The command that adds the memory server to a harness for every project, or `None` for
 /// a harness without one.
 pub(super) fn connect_command(harness: &HarnessKind) -> Option<String> {
@@ -27,7 +33,7 @@ pub(super) fn connect_command(harness: &HarnessKind) -> Option<String> {
         HarnessKind::OpenCode => "opencode mcp add --global bowyer --",
         _ => return None,
     };
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "bowyer".into());
+    let exe = server_exe(std::env::var_os("APPIMAGE").map(std::path::PathBuf::from).filter(|path| path.is_file()), std::env::current_exe().ok()).to_string_lossy().into_owned();
     let exe = if cfg!(windows) { format!("'{}'", exe.replace('\'', "''")) } else { envs::shell_quote(&exe) };
     Some(format!("{add} {exe} mcp"))
 }
@@ -329,8 +335,21 @@ impl mcp::digest::Summarizer for Replay {
 
 #[cfg(test)]
 mod tests {
-    use super::connect_command;
+    use super::{connect_command, server_exe};
     use model::HarnessKind;
+    use std::path::PathBuf;
+
+    /// A command the user runs once must name the AppImage, whose mount is gone after the
+    /// window closes, rather than the program inside it.
+    #[test]
+    fn the_kept_command_names_the_appimage_not_its_mount() {
+        assert_eq!(
+            server_exe(Some(PathBuf::from("/home/u/Bowyer.AppImage")), Some(PathBuf::from("/tmp/.mount_ab/usr/bin/bowyer"))),
+            PathBuf::from("/home/u/Bowyer.AppImage")
+        );
+        assert_eq!(server_exe(None, Some(PathBuf::from("/usr/bin/bowyer"))), PathBuf::from("/usr/bin/bowyer"));
+        assert_eq!(server_exe(Some(PathBuf::new()), None), PathBuf::from("bowyer"));
+    }
 
     #[test]
     fn each_harness_gets_its_own_add_command() {

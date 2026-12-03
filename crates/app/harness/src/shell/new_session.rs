@@ -81,6 +81,12 @@ fn branch_name() -> String {
     format!("task-{}", letters.into_iter().collect::<String>())
 }
 
+/// Whether the session starts in a branch of its own: a new folder is no repository yet, so
+/// the switch, hidden while that place is chosen, does not apply there.
+fn own_branch_for(place: &Option<Place>, wanted: bool) -> bool {
+    wanted && matches!(place, Some(Place::Project(_) | Place::Folder))
+}
+
 /// Numbers the starts of the dialog.
 static STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -215,7 +221,8 @@ impl Shell {
         if dialog.busy.is_some() {
             return;
         }
-        let (env_id, harness, own_branch) = (dialog.env.clone(), dialog.harness.clone(), dialog.own_branch);
+        let (env_id, harness) = (dialog.env.clone(), dialog.harness.clone());
+        let own_branch = own_branch_for(&dialog.place, dialog.own_branch);
         let (path, make) = match &dialog.place {
             Some(Place::Project(root)) => (root.clone(), false),
             Some(Place::Folder) => (dialog.path.text.trim().to_owned(), false),
@@ -609,7 +616,17 @@ impl Shell {
 mod tests {
     use model::HarnessKind;
 
-    use super::install_command;
+    use super::{Place, install_command, own_branch_for};
+
+    /// The switch of a branch of its own is hidden for a new folder; its old value must not
+    /// make the session start in a worktree of whatever repository holds that folder.
+    #[test]
+    fn a_new_folder_never_gets_a_branch_of_its_own() {
+        assert!(own_branch_for(&Some(Place::Project("/w".into())), true));
+        assert!(!own_branch_for(&Some(Place::New), true));
+        assert!(!own_branch_for(&Some(Place::Folder), false));
+        assert!(!own_branch_for(&None, true));
+    }
 
     #[test]
     fn each_harness_installs_the_official_way() {

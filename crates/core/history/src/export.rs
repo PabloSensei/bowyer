@@ -166,6 +166,7 @@ mod tests {
             key: SessionKey { env: EnvId::local(), harness: HarnessKind::Claude, id: "s1".into() },
             title: "Fix the parser".into(),
             first_prompt: None,
+            first_attachment: false,
             cwd: Some("/work/app".into()),
             git_branch: None,
             model: Some("claude-haiku-4-5".into()),

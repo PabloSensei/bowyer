@@ -390,6 +390,12 @@ fn ask(writer: &Writer, request: Value, params: &Value, permission: Permission, 
         };
         writer.send(&json!({"jsonrpc": "2.0", "id": request, "result": {"outcome": outcome}}));
     };
+    // A question without options cannot be answered: cancelling it lets the agent go on
+    // instead of a card that waits for a choice nobody can make.
+    if options.is_empty() {
+        reply(writer, None);
+        return;
+    }
     if let Some(choice) = automatic_answer(permission, &kind, &options) {
         reply(writer, Some(choice));
         return;
@@ -535,6 +541,28 @@ mod tests {
         assert_eq!(file_uri(r"C:\w\a b.txt"), "file:///C:/w/a%20b.txt");
         let answer = messages.iter().find(|m| m["id"] == 0 && m.get("result").is_some()).expect("the question is answered");
         assert_eq!(answer["result"]["outcome"]["optionId"], "once");
+    }
+
+    /// A question with no options cannot be answered from the window: it is cancelled at
+    /// once, so the agent goes on instead of waiting for a choice that cannot come.
+    #[test]
+    fn a_question_without_options_is_cancelled_at_once() {
+        let sink = Sink::default();
+        let (sender, mut events) = unbounded();
+        let mut lines = agent_lines(4);
+        lines[4] = r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ses_1","toolCall":{"toolCallId":"c1","title":"tap","kind":"execute","rawInput":{}},"options":[]}}"#.to_owned();
+        let error = run_turn(sink.clone(), lines.into_iter(), &spec(None, Permission::Settings), &[], &sender);
+        assert_eq!(error, None);
+        let messages = sent(&sink);
+        let answer = messages.iter().find(|m| m["id"] == 0 && m.get("result").is_some()).expect("answered at once");
+        assert_eq!(answer["result"]["outcome"], json!({"outcome": "cancelled"}));
+        let mut asked = false;
+        while let Ok(Some(event)) = events.try_next() {
+            if let LiveEvent::Permission(_) = event {
+                asked = true;
+            }
+        }
+        assert!(!asked, "no card is shown");
     }
 
     #[test]

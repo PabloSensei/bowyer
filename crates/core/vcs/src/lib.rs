@@ -291,7 +291,7 @@ pub fn parse_log(out: &str) -> Vec<Commit> {
                 short: (*short).to_owned(),
                 subject: (*subject).to_owned(),
                 author: (*author).to_owned(),
-                time_ms: time.trim().parse::<i64>().ok()? * 1000,
+                time_ms: time.trim().parse::<i64>().ok()?.saturating_mul(1000),
             })
         })
         .collect()
@@ -520,6 +520,9 @@ mod tests {
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].subject, "Fix the parser");
         assert_eq!(commits[1].time_ms, 1_794_000_000_000);
+        // A date no clock gives must not panic a debug build.
+        let absurd = parse_log("abc\x1fabc\x1fNow\x1fAda\x1f9223372036854775807\x1e\n");
+        assert_eq!(absurd[0].time_ms, i64::MAX);
 
         let branch = parse_branch("# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -1\n1 .M N... x\n");
         assert_eq!(branch, Branch { name: Some("main".into()), upstream: Some("origin/main".into()), ahead: 2, behind: 1 });

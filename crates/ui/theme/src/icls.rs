@@ -52,6 +52,8 @@ const ATTRIBUTES: &[(&str, &str)] = &[
 
 /// Reads a scheme of the other IDE into a theme over `parent`, of the look `dark`.
 pub fn from_icls(xml: &str, parent: &str, dark: bool) -> Result<ThemeFile, ThemeError> {
+    // An editor on Windows may save the file with a byte order mark.
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let document = Document::parse(xml)
         .map_err(|error| ThemeError::new(format!("not an XML file: {error}")))?;
     let scheme = document
@@ -224,6 +226,12 @@ mod tests {
         assert_eq!(read_color("0").as_deref(), Some("#000000"));
         assert_eq!(read_color("fff").as_deref(), Some("#000fff"), "not the short form of white");
         assert_eq!(read_color("2b2b2b").as_deref(), Some("#2b2b2b"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_xml_is_read() {
+        let text = format!("\u{feff}{SAMPLE}");
+        assert!(from_icls(&text, "dark", true).is_ok());
     }
 
     #[test]

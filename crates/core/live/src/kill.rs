@@ -6,6 +6,9 @@
 use std::io;
 use std::process::{Command, Stdio};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+
 /// One process of a listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Proc {
@@ -51,12 +54,32 @@ fn descendants(processes: &[Proc], root: u32) -> Vec<u32> {
     found
 }
 
+/// A command line with PowerShell's encoded commands decoded: a harness that runs a command
+/// through `-EncodedCommand` or `-enc` keeps it as base64 UTF-16LE, which a plain search
+/// would never see.
+fn searchable(args: &str) -> String {
+    let mut text = args.to_owned();
+    let mut words = args.split_whitespace();
+    while let Some(word) = words.next() {
+        let name = word.trim_start_matches('-').to_ascii_lowercase();
+        if name != "encodedcommand" && name != "enc" {
+            continue;
+        }
+        let Some(encoded) = words.next() else { break };
+        let Ok(bytes) = BASE64.decode(encoded.trim_matches('"')) else { continue };
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        text.push('\n');
+        text.push_str(&String::from_utf16_lossy(&units));
+    }
+    text
+}
+
 /// The processes that run `command` under `root`: the topmost ones whose command line holds
 /// it (a shell and the program it runs both do; the shell goes, and its program with it).
 pub(crate) fn targets(processes: &[Proc], root: u32, command: &str) -> Vec<u32> {
     let Some(needle) = needle(command) else { return Vec::new() };
     let under = descendants(processes, root);
-    let matching: Vec<&Proc> = processes.iter().filter(|p| under.contains(&p.pid) && p.args.contains(&needle)).collect();
+    let matching: Vec<&Proc> = processes.iter().filter(|p| under.contains(&p.pid) && searchable(&p.args).contains(&needle)).collect();
     matching.iter().filter(|p| !matching.iter().any(|other| other.pid == p.parent)).map(|p| p.pid).collect()
 }
 
@@ -246,6 +269,22 @@ mod tests {
         assert!(status.success(), "the agent ended by itself");
         assert!(out.contains("after-stop") && !out.contains("late-32"), "{out}");
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped, not waited out");
+    }
+
+    /// A harness on Windows can wrap a command in `powershell -EncodedCommand` (base64
+    /// UTF-16LE): its text is not in the command line as is, but the process is still found.
+    #[test]
+    fn a_command_hidden_in_a_powershell_encoded_argument_is_found() {
+        let command = r#"python -c "import time; time.sleep(60); print(42)""#;
+        let encoded = |text: &str| {
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            BASE64.encode(bytes)
+        };
+        for flag in ["-EncodedCommand", "-enc", "-ENCODEDCOMMAND"] {
+            let listing = format!("812\t4\tpowershell.exe -NoProfile {flag} {}\n", encoded(command));
+            assert_eq!(targets(&parse_listing(&listing), 4, command), [812], "{flag}");
+        }
+        assert!(targets(&parse_listing("812\t4\tpowershell.exe -c echo hi\n"), 4, command).is_empty());
     }
 
     #[test]

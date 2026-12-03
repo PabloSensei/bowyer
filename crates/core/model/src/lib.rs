@@ -145,6 +145,10 @@ pub struct SessionSummary {
     pub title: String,
     /// The first prompt, for search and for a title when the harness gave none.
     pub first_prompt: Option<String>,
+    /// The first prompt was only a picture or a file, with no text: the window names such a
+    /// session by a label and its date, and the summary keeps no title or prompt for it.
+    #[serde(default)]
+    pub first_attachment: bool,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
     pub model: Option<String>,
@@ -545,11 +549,15 @@ pub struct SpendReport {
     pub total: f64,
     /// Every model's price was known.
     pub complete: bool,
+    /// Sessions of the account whose history could not be read: their spending is
+    /// missing, and the report is incomplete whenever this is above zero.
+    pub unread: usize,
 }
 
 /// Sums what sessions spent from UTC day `first_day` to `last_day`, each call a session
-/// shares with another (a resumed copy) once.
-pub fn spend_report(inputs: &[SpendInput], first_day: i64, last_day: i64) -> SpendReport {
+/// shares with another (a resumed copy) once. `unread` is how many sessions could not be
+/// read: their spending is missing, and the report keeps the count.
+pub fn spend_report(inputs: &[SpendInput], first_day: i64, last_day: i64, unread: usize) -> SpendReport {
     let mut days: std::collections::BTreeMap<i64, UsageSum> = (first_day..=last_day).map(|day| (day, UsageSum::default())).collect();
     let mut projects: Vec<(String, UsageSum)> = Vec::new();
     let mut total = UsageSum::default();
@@ -582,7 +590,14 @@ pub fn spend_report(inputs: &[SpendInput], first_day: i64, last_day: i64) -> Spe
     let mut projects: Vec<(String, f64)> = projects.iter().map(|(name, sum)| (name.clone(), cost(sum))).filter(|(_, usd)| *usd > 0.0).collect();
     projects.sort_by(|a, b| b.1.total_cmp(&a.1));
     sessions.sort_by(|a, b| b.2.total_cmp(&a.2));
-    SpendReport { days: days.iter().map(|(day, sum)| (*day, cost(sum))).collect(), projects, sessions, total: cost(&total), complete }
+    SpendReport {
+        days: days.iter().map(|(day, sum)| (*day, cost(sum))).collect(),
+        projects,
+        sessions,
+        total: cost(&total),
+        complete,
+        unread,
+    }
 }
 
 /// A prompt that only got API errors, at the end of a Claude Code session.
@@ -997,8 +1012,8 @@ fn edit_effects<'a>(name: &str, input: &'a Value) -> Vec<EditEffect<'a>> {
         _ => {
             let mut effect = EditEffect::new(path, ChangeKind::Modified);
             effect.replace(
-                str_field(input, &["old_string", "oldString", "old_str"]).unwrap_or_default(),
-                str_field(input, &["new_string", "newString", "new_str"]).unwrap_or_default(),
+                str_field(input, &["old_string", "oldString", "oldText", "old_str"]).unwrap_or_default(),
+                str_field(input, &["new_string", "newString", "newText", "new_str"]).unwrap_or_default(),
             );
             vec![effect]
         }
@@ -1177,7 +1192,8 @@ mod tests {
             project: project.into(),
             days: transcript.spent_by_day(at(day - 5)),
         };
-        let report = spend_report(&[input("a", "/p", &first), input("a2", "/p", &copy), input("b", "/q", &other)], day, day + 2);
+        let inputs = [input("a", "/p", &first), input("a2", "/p", &copy), input("b", "/q", &other)];
+        let report = spend_report(&inputs, day, day + 2, 0);
         let per_million = pricing::session_cost(&[("claude-haiku-4-5".into(), output(1_000_000))]).0;
         assert!(per_million > 0.0);
         let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
@@ -1190,6 +1206,10 @@ mod tests {
         assert!(close(report.projects[0].1, 2.0 * per_million));
         assert_eq!(report.sessions.iter().map(|(_, title, _)| title.as_str()).collect::<Vec<_>>(), vec!["a", "b", "a2"]);
         assert!(report.complete);
+        assert_eq!(report.unread, 0);
+        let partly = spend_report(&inputs, day, day + 2, 2);
+        assert!(partly.complete, "every price is still known");
+        assert_eq!(partly.unread, 2);
     }
 
     #[test]
@@ -1222,6 +1242,19 @@ mod tests {
         assert_eq!(changes[0].kind, ChangeKind::Created);
     }
 
+    /// Pi's edit tool names its arguments `path`, `oldText` and `newText`: the lines count
+    /// like those of Claude's `Edit`.
+    #[test]
+    fn an_edit_with_pis_argument_names_counts_its_lines() {
+        let transcript = Transcript {
+            entries: vec![entry(vec![call("edit", json!({"path": "src/a.rs", "oldText": "one\ntwo", "newText": "one\nthree"}), Some("ok"))])],
+            ..Default::default()
+        };
+        let changes = transcript.changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!((changes[0].path.as_str(), changes[0].added, changes[0].removed), ("src/a.rs", 1, 1));
+    }
+
     #[test]
     fn an_unanswered_shell_call_runs_only_in_a_live_session() {
         let transcript = Transcript {
@@ -1249,6 +1282,7 @@ mod tests {
             key: SessionKey { env: EnvId::local(), harness: HarnessKind::Claude, id: "abcdef123".into() },
             title: String::new(),
             first_prompt: Some("\n  fix the build\nplease".into()),
+            first_attachment: false,
             cwd: None,
             git_branch: None,
             model: None,

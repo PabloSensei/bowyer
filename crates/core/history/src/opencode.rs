@@ -8,6 +8,7 @@
 //! Python there opens it read-only and copies only the session rows a read needs into a
 //! small file, so credentials stay on the host (see [`EXTRACT_SCRIPT`]).
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -86,10 +87,16 @@ try:
             'time', json_object('completed', json_extract(m.data, '$.time.completed')),
             'content', (SELECT json_group_array(json_object('state', json_object('status', json_extract(value, '$.state.status'))))
                         FROM json_each(m.data, '$.content')))"""})
+        # Newer versions keep a message's content in parts of their own.
+        copy('session_part', """SELECT m.* FROM session_part m WHERE m.message_id IN (
+            SELECT id FROM session_message s WHERE s.seq = (
+              SELECT max(seq) FROM session_message WHERE session_id = s.session_id AND type <> 'system'))""",
+          slim={'data': "json_object('state', json_object('status', json_extract(m.data, '$.state.status')))"})
     else:
         copy('session_v2', 'SELECT * FROM session_v2 WHERE id = ?', (sid,))
         copy('session', 'SELECT * FROM session WHERE id = ?', (sid,))
         copy('session_message', 'SELECT * FROM session_message WHERE session_id = ?', (sid,))
+        copy('session_part', 'SELECT * FROM session_part WHERE session_id = ?', (sid,))
         copy('message', 'SELECT * FROM message WHERE session_id = ?', (sid,))
         copy('part', 'SELECT * FROM part WHERE message_id IN (SELECT id FROM message WHERE session_id = ?)', (sid,))
     dst.commit()
@@ -177,6 +184,7 @@ fn column_or_null(connection: &Connection, table: &str, column: &str) -> &'stati
         "directory" => "directory",
         "title" => "title",
         "model" => "model",
+        "time_archived" => "time_archived",
         _ => "NULL",
     }
 }
@@ -211,6 +219,7 @@ impl HistorySource for OpenCodeSource {
             key: SessionKey { env: env.id(), harness: HarnessKind::OpenCode, id: id.clone() },
             title: title.unwrap_or_default(),
             first_prompt: prompt.map(|p| model::shorten(p.trim(), 500)),
+            first_attachment: false,
             cwd: dir,
             git_branch: None,
             model: model_id(model),
@@ -247,13 +256,15 @@ impl HistorySource for OpenCodeSource {
         if has_table(&connection, "session") {
             let known: std::collections::HashSet<String> = sessions.iter().map(|s| s.key.id.clone()).collect();
             let column = |name| column_or_null(&connection, "session", name);
+            // An old `session` keeps its archived sessions apart the same way version 2 does.
             let mut statement = connection
                 .prepare(&format!(
-                    "SELECT id, {}, {}, {}, {}, time_created, time_updated FROM session",
+                    "SELECT id, {}, {}, {}, {}, time_created, time_updated FROM session WHERE {} IS NULL",
                     column("parent_id"),
                     column("directory"),
                     column("title"),
                     column("model"),
+                    column("time_archived"),
                 ))
                 .map_err(sql_error)?;
             let rows = statement
@@ -266,14 +277,21 @@ impl HistorySource for OpenCodeSource {
         // Where the turn stands, for the sessions written lately; older ones show no state.
         if has_table(&connection, "session_message") {
             let recent = now_ms() - TURN_WINDOW_MS;
+            // Newer versions keep a message's content in `session_part`.
+            let parts = if has_table(&connection, "session_part") {
+                " + (SELECT count(*) FROM session_part p WHERE p.message_id = m.id
+                     AND json_extract(p.data, '$.state.status') IN ('running', 'pending'))"
+            } else {
+                ""
+            };
             let mut statement = connection
-                .prepare(
-                    "SELECT type, json_extract(data, '$.finish'), json_extract(data, '$.time.completed'),
-                       (SELECT count(*) FROM json_each(data, '$.content')
-                         WHERE json_extract(value, '$.state.status') IN ('running', 'pending'))
-                     FROM session_message WHERE session_id = ?1 AND type <> 'system'
-                     ORDER BY seq DESC LIMIT 1",
-                )
+                .prepare(&format!(
+                    "SELECT m.type, json_extract(m.data, '$.finish'), json_extract(m.data, '$.time.completed'),
+                       (SELECT count(*) FROM json_each(m.data, '$.content')
+                         WHERE json_extract(value, '$.state.status') IN ('running', 'pending')){parts}
+                     FROM session_message m WHERE m.session_id = ?1 AND m.type <> 'system'
+                     ORDER BY m.seq DESC LIMIT 1",
+                ))
                 .map_err(sql_error)?;
             for session in sessions.iter_mut().filter(|s| s.updated_ms >= recent) {
                 session.turn = statement
@@ -302,14 +320,15 @@ impl HistorySource for OpenCodeSource {
         let connection = open(&local.path)?;
         let mut transcript = if has_table(&connection, "session_message") {
             let mut statement = connection
-                .prepare("SELECT type, data, time_created FROM session_message WHERE session_id = ?1 ORDER BY seq")
+                .prepare("SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 ORDER BY seq")
                 .map_err(sql_error)?;
-            let rows: Vec<(String, String, i64)> = statement
-                .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            let rows: Vec<V2Row> = statement
+                .query_map([id], |row| Ok(V2Row { id: row.get(0)?, kind: row.get(1)?, data: row.get(2)?, created: row.get(3)? }))
                 .map_err(sql_error)?
                 .flatten()
                 .collect();
-            if rows.is_empty() { None } else { Some(parse_v2(&rows, summary.model.clone())) }
+            let parts = if has_table(&connection, "session_part") { parts_of(&connection, id)? } else { HashMap::new() };
+            if rows.is_empty() { None } else { Some(parse_v2(&rows, &parts, summary.model.clone())) }
         } else {
             None
         };
@@ -367,11 +386,36 @@ fn tool_block(item: &Value, id_field: &str, name_field: &str) -> Block {
     }
 }
 
-/// Rows of `session_message` in order: `(type, data, time_created)`.
-pub fn parse_v2(rows: &[(String, String, i64)], model: Option<String>) -> Transcript {
+/// A row of `session_message`.
+pub struct V2Row {
+    pub id: String,
+    pub kind: String,
+    pub data: String,
+    pub created: i64,
+}
+
+/// The parts of a session's messages in order, by message id: newer versions of OpenCode
+/// keep an answer's text, reasoning and tools in `session_part` and leave the message's own
+/// `content` empty.
+fn parts_of(connection: &Connection, session: &str) -> io::Result<HashMap<String, Vec<Value>>> {
+    let mut statement = connection
+        .prepare("SELECT message_id, data FROM session_part WHERE session_id = ?1 ORDER BY message_id, ordinal")
+        .map_err(sql_error)?;
+    let rows = statement.query_map([session], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(sql_error)?;
+    let mut parts: HashMap<String, Vec<Value>> = HashMap::new();
+    for (message, data) in rows.flatten() {
+        if let Ok(value) = serde_json::from_str(&data) {
+            parts.entry(message).or_default().push(value);
+        }
+    }
+    Ok(parts)
+}
+
+/// Rows of `session_message` in order, with the parts of their messages.
+pub fn parse_v2(rows: &[V2Row], parts: &HashMap<String, Vec<Value>>, model: Option<String>) -> Transcript {
     // Calls before the first message that names its model are the session's model's.
     let mut transcript = Transcript { model, ..Transcript::default() };
-    for (kind, data, created) in rows {
+    for V2Row { id, kind, data, created } in rows {
         let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
         let next_id = transcript.entries.len().to_string();
         let entry = |role, blocks, compact| Entry {
@@ -411,7 +455,9 @@ pub fn parse_v2(rows: &[(String, String, i64)], model: Option<String>) -> Transc
             }
             "assistant" => {
                 let mut blocks = Vec::new();
-                for item in value.get("content").and_then(Value::as_array).into_iter().flatten() {
+                let content = value.get("content").and_then(Value::as_array).filter(|content| !content.is_empty());
+                let items = content.or_else(|| parts.get(id));
+                for item in items.into_iter().flatten() {
                     match item.get("type").and_then(Value::as_str) {
                         Some("text") => blocks.push(Block::Text { text: text_of(item.get("text").unwrap_or(&Value::Null)) }),
                         Some("reasoning") => {
@@ -676,6 +722,88 @@ mod tests {
         // The first call names no model: it counts as the session's, which has a price.
         let buckets: Vec<&str> = transcript.usage_by_model.iter().map(|(bucket, _)| bucket.as_str()).collect();
         assert!(!buckets.iter().any(|bucket| bucket.contains("unknown")), "{buckets:?}");
+    }
+
+    /// Newer versions leave an answer's `content` empty and keep its text, reasoning and
+    /// tools in `session_part`: the answer is read from there, and a tool running in a part
+    /// tells the turn waits for it.
+    #[test]
+    fn an_answer_kept_in_parts_is_read() {
+        let dir = TempDir::new("opencode_parts");
+        fixture(dir.path());
+        let db = dir.path().join(".local/share/opencode/opencode.db");
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+                  call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+                INSERT INTO session_message VALUES ('m5', 'ses_1', 'user', 5, 1400, '{"text":"And the docs?"}');
+                INSERT INTO session_message VALUES ('m6', 'ses_1', 'assistant', 6, 1500,
+                  '{"content":[],"finish":"stop","time":{"completed":1600},"tokens":{"input":3,"output":4,"reasoning":0,"cache":{"read":430,"write":0}}}');
+                INSERT INTO session_part VALUES ('m6', 'ses_1', 1, 'text', NULL, 1550, 1550, '{"type":"text","text":"The docs build too."}');
+                INSERT INTO session_part VALUES ('m6', 'ses_1', 0, 'reasoning', NULL, 1510, 1510, '{"type":"reasoning","text":"check docs"}');
+                "#,
+            )
+            .unwrap();
+        connection.execute("UPDATE session_v2 SET time_updated = ?1 WHERE id = 'ses_1'", [now_ms()]).unwrap();
+        drop(connection);
+        let env = LocalEnvironment::with_home(dir.path());
+        let sessions = OpenCodeSource.scan(&env, &(), dir.path()).unwrap();
+        assert_eq!(sessions[0].turn, Some(TurnState::Idle));
+        let transcript = OpenCodeSource.load(&env, &sessions[0], dir.path()).unwrap();
+        let answer = transcript.entries.last().unwrap();
+        assert_eq!(answer.role, Role::Assistant);
+        assert!(matches!(&answer.blocks[..], [Block::Thinking { text: a }, Block::Text { text: b }] if a == "check docs" && b == "The docs build too."), "{:?}", answer.blocks);
+
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                r#"
+                INSERT INTO session_message VALUES ('m7', 'ses_1', 'assistant', 7, 1700, '{"content":[],"finish":"tool-calls","time":{"completed":1800}}');
+                INSERT INTO session_part VALUES ('m7', 'ses_1', 0, 'tool', 'c9', 1710, 1710, '{"type":"tool","id":"c9","name":"shell","state":{"status":"running","input":{"command":"make docs"}}}');
+                "#,
+            )
+            .unwrap();
+        drop(connection);
+        let sessions = OpenCodeSource.scan(&env, &(), dir.path()).unwrap();
+        assert_eq!(sessions[0].turn, Some(TurnState::ToolPending), "a tool runs in a part");
+
+        let python = ["python3", "python"].into_iter().find(|python| {
+            std::process::Command::new(python).arg("--version").output().is_ok_and(|out| out.status.success())
+        });
+        let Some(python) = python else { return };
+        for (mode, id, count) in [("scan", "", 1), ("session", "ses_1", 3)] {
+            let out = std::process::Command::new(python).args(["-c", EXTRACT_SCRIPT, db.to_str().unwrap(), mode, id]).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let path = dir.path().join(format!("{mode}-parts.db"));
+            std::fs::write(&path, decode_extract(&String::from_utf8(out.stdout).unwrap()).unwrap()).unwrap();
+            let extract = Connection::open(path).unwrap();
+            let parts: i64 = extract.query_row("SELECT count(*) FROM session_part", [], |row| row.get(0)).unwrap();
+            assert_eq!(parts, count, "{mode}: the parts a read needs");
+        }
+    }
+
+    /// An old `session` table keeps its archived sessions out of the list, as version 2 does;
+    /// a table from a version without the column lists every session.
+    #[test]
+    fn an_old_session_table_leaves_archived_sessions_out() {
+        let dir = TempDir::new("opencode-old-archive");
+        let folder = dir.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&folder).unwrap();
+        let connection = Connection::open(folder.join("opencode.db")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+                 INSERT INTO session VALUES ('ses_a', NULL, '/w', 'Active', 1, 2, NULL);
+                 INSERT INTO session VALUES ('ses_b', NULL, '/w', 'Archived', 3, 4, 5);",
+            )
+            .unwrap();
+        drop(connection);
+        let env = LocalEnvironment::with_home(dir.path());
+        let sessions = OpenCodeSource.scan(&env, &(), dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "Active");
     }
 
     /// A `session` table of a version before the `model` column still lists its sessions.

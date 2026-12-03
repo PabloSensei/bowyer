@@ -144,7 +144,8 @@ impl TermView {
             return;
         }
         // Ctrl+Shift+C copies; Ctrl+C copies a selection and interrupts without one.
-        let copy_key = modifiers.control && !modifiers.alt && stroke.key == "c";
+        // On macOS Command+C copies, as in every other field of the window.
+        let copy_key = !modifiers.alt && stroke.key == "c" && (modifiers.control || (cfg!(target_os = "macos") && modifiers.platform));
         if copy_key && (modifiers.shift || self.selection.is_some()) {
             cx.stop_propagation();
             if self.copy_selection(cx) {

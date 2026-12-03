@@ -21,7 +21,7 @@ use model::pricing::{self, CacheState, CompactBet};
 use model::{HarnessKind, SessionKey, Transcript, Usage};
 use ui_kit::prelude::*;
 
-use super::{Shell, now_ms};
+use super::{Shell, now_ms, session_title};
 use crate::i18n::t;
 
 /// How long before the cache goes a ping or a compaction starts: Claude Code needs a few
@@ -108,6 +108,12 @@ pub(super) struct Keep {
 impl Keep {
     pub fn new(min: f64, compact: bool, switches: HashMap<String, bool>) -> Self {
         Self { min, compact, switches, ..Self::default() }
+    }
+
+    /// A start that failed: an automatic compaction that did not begin is not running, so
+    /// what fails later in its session is the session's own, not the compaction's.
+    pub(super) fn start_failed(&mut self, key: &SessionKey) {
+        self.compacting.remove(key);
     }
 }
 
@@ -236,7 +242,7 @@ impl Shell {
         if summary.is_some_and(|s| s.updated_ms > planned.chain.after_ms + 15_000) {
             return;
         }
-        let title = summary.map(|s| s.display_title()).unwrap_or_else(|| key.id.clone());
+        let title = summary.map(session_title).unwrap_or_else(|| key.id.clone());
         let typing = self.open.as_ref().is_some_and(|open| open.summary.key == *key) && (!self.composer.text.trim().is_empty() || !self.attachments.is_empty());
         let step = match planned.step {
             Step::Compact if typing && planned.chain.pings < MAX_PINGS => Step::Ping,
@@ -315,7 +321,7 @@ impl Shell {
         if self.keep.chains.get(&chain.key) != Some(&chain.id) {
             return;
         }
-        let title = self.summaries.iter().find(|s| s.key == chain.key).map_or_else(|| chain.key.id.clone(), |s| s.display_title());
+        let title = self.summaries.iter().find(|s| s.key == chain.key).map_or_else(|| chain.key.id.clone(), |s| session_title(s));
         let Some(usage) = call else {
             self.keep.chains.remove(&chain.key);
             self.status = Some(t("autocompact.ping_failed").replace("{title}", &title));
@@ -513,6 +519,20 @@ mod tests {
         let usage = |cache_read, cache_write| Usage { input: 2, output: 4, cache_read, cache_write, cache_write_long: 0 };
         assert!(hit(&usage(35_870, 135), 35_872));
         assert!(!hit(&usage(0, 35_900), 35_872));
+    }
+
+    /// A compaction that could not start leaves no mark: what fails later in its session is
+    /// the session's own, not a compaction that never ran.
+    #[test]
+    fn a_compaction_that_failed_to_start_is_forgotten() {
+        use model::{EnvId, HarnessKind, SessionKey};
+        let key = |id: &str| SessionKey { env: EnvId::local(), harness: HarnessKind::Claude, id: id.into() };
+        let mut keep = super::Keep::new(0.25, true, Default::default());
+        keep.compacting.insert(key("a"));
+        keep.compacting.insert(key("b"));
+        keep.start_failed(&key("a"));
+        assert!(!keep.compacting.contains(&key("a")));
+        assert!(keep.compacting.contains(&key("b")), "another session's compaction stays");
     }
 
     #[test]

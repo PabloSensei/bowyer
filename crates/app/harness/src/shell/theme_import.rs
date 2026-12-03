@@ -57,7 +57,8 @@ impl Shell {
 }
 
 /// The theme of a file by its extension. A VS Code theme reads the files it names next to
-/// itself; a scheme of the other IDE has no look of its own and takes the current one.
+/// itself, and those of an include next to the file that names them; a scheme of the other
+/// IDE has no look of its own and takes the current one.
 fn read_theme(path: &Path, current: &str, dark: bool) -> Result<ThemeFile, String> {
     let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -110,6 +111,22 @@ mod tests {
         assert_eq!(file.name, "dusk");
         assert_eq!(file.ui.get("editor_bg"), Some(&"#202020".to_owned()));
         assert_eq!(file.syntax.get("keyword"), Some(&"#ff0000".to_owned()));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// An include inside an include is read next to the file that names it, not next to
+    /// the imported theme.
+    #[test]
+    fn a_nested_include_is_read_beside_its_own_file() {
+        let folder = std::env::temp_dir().join(format!("bowyer-vscode-nested-{}", std::process::id()));
+        let themes = folder.join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        std::fs::write(themes.join("base.json"), r##"{"include": "./syntax.json"}"##).unwrap();
+        std::fs::write(themes.join("syntax.json"), r##"{"tokenColors": [{"scope": "comment", "settings": {"foreground": "#008000"}}]}"##).unwrap();
+        let path = folder.join("dusk-color-theme.json");
+        std::fs::write(&path, r##"{"include": "./themes/base.json", "colors": {"editor.background": "#202020"}}"##).unwrap();
+        let file = read_theme(&path, "dark", true).unwrap();
+        assert_eq!(file.syntax.get("comment"), Some(&"#008000".to_owned()));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

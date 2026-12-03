@@ -27,7 +27,7 @@ mod trash;
 mod turns;
 
 pub use antigravity::AntigravitySource;
-pub use claude::{ClaudeFollower, ClaudeParser, ClaudeSource, claude_tail, hook_feedback, turn_of_tail};
+pub use claude::{ClaudeFollower, ClaudeParser, ClaudeSource, claude_config_dir, claude_global_config, claude_tail, hook_feedback, turn_of_tail};
 pub use commands::{CommandSource, HarnessCommand, claude_commands};
 pub use codex::{CodexSource, codex_tail, codex_turn_of_tail};
 pub use dsh::DshSource;
@@ -75,6 +75,27 @@ pub trait HistorySource: Send + Sync {
         summary: &SessionSummary,
         cache: &Path,
     ) -> io::Result<Transcript>;
+}
+
+/// One summary per session key. A copied history file gives two summaries with the same id,
+/// which would open the same session; the newer file stands for it.
+pub(crate) fn newest_per_key(sessions: Vec<SessionSummary>) -> Vec<SessionSummary> {
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut kept: Vec<SessionSummary> = Vec::with_capacity(sessions.len());
+    for summary in sessions {
+        match at.get(&summary.key.encode()) {
+            Some(&ix) => {
+                if summary.source.modified_ms > kept[ix].source.modified_ms {
+                    kept[ix] = summary;
+                }
+            }
+            None => {
+                at.insert(summary.key.encode(), kept.len());
+                kept.push(summary);
+            }
+        }
+    }
+    kept
 }
 
 /// The sources of the built-in harnesses.

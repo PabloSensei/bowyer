@@ -10,7 +10,7 @@ use model::{EnvId, HarnessKind, SessionKey, SpendReport};
 use ui_kit::prelude::*;
 use ui_kit::*;
 
-use super::{Shell, now_ms};
+use super::{Shell, now_ms, session_title};
 use crate::i18n::t;
 
 /// Days the history covers.
@@ -107,7 +107,7 @@ impl Shell {
         let titles: HashMap<SessionKey, String> = sessions
             .iter()
             .map(|summary| {
-                let title = self.placements.get(&summary.key).and_then(|placement| placement.title.clone()).unwrap_or_else(|| summary.display_title());
+                let title = self.placements.get(&summary.key).and_then(|placement| placement.title.clone()).unwrap_or_else(|| session_title(summary));
                 (summary.key.clone(), title)
             })
             .collect();
@@ -117,13 +117,20 @@ impl Shell {
         let task = cx.background_spawn(async move {
             let source = history::source_for(&harness)?;
             let mut inputs = Vec::new();
+            let mut unread = 0usize;
             for summary in &sessions {
                 let stamp = summary.updated_ms;
                 let known = cache.lock().ok().and_then(|cache| cache.get(&summary.key).filter(|(at, _)| *at == stamp).map(|(_, days)| days.clone()));
                 let days = match known {
                     Some(days) => days,
                     None => {
-                        let Ok(transcript) = source.load(&*env, summary, &remote) else { continue };
+                        let transcript = match source.load(&*env, summary, &remote) {
+                            Ok(transcript) => transcript,
+                            Err(_) => {
+                                unread += 1;
+                                continue;
+                            }
+                        };
                         let days = transcript.spent_by_day(since);
                         if let Ok(mut cache) = cache.lock() {
                             cache.insert(summary.key.clone(), (stamp, days.clone()));
@@ -138,7 +145,7 @@ impl Shell {
                     days,
                 });
             }
-            Some(model::spend_report(&inputs, first, today))
+            Some(model::spend_report(&inputs, first, today, unread))
         });
         cx.spawn(async move |this, cx| {
             let report = task.await;
@@ -209,6 +216,10 @@ impl Shell {
             None => parts.push(muted(t("spend.counting").to_owned()).into_any_element()),
             Some(report) => {
                 let mut note = if subscription { t("spend.note_subscription").to_owned() } else { t("spend.note_api").to_owned() };
+                // A missing session and a missing price both leave the total short: name each.
+                if report.unread > 0 {
+                    note = format!("{note} · {}", t("plan.unread").replace("{n}", &report.unread.to_string()));
+                }
                 if !report.complete {
                     note = format!("{note} · {}", t("plan.partial"));
                 }

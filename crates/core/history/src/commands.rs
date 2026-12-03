@@ -133,7 +133,7 @@ fn plugin_roots(env: &dyn Environment, claude: &str, cwd: &str) -> Vec<Root> {
 /// name; a project's own come before the user's of the same name.
 pub fn claude_commands(env: &dyn Environment, cwd: &str) -> Vec<HarnessCommand> {
     let Ok(home) = env.home() else { return Vec::new() };
-    let claude = env.join(&home, ".claude");
+    let claude = crate::claude::claude_config_dir(env, &home);
     let mut roots = vec![
         Root { dir: env.join(cwd, ".claude"), prefix: String::new(), command: CommandSource::ProjectCommand, skill: CommandSource::ProjectSkill },
         Root { dir: claude.clone(), prefix: String::new(), command: CommandSource::UserCommand, skill: CommandSource::UserSkill },

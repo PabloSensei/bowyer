@@ -503,6 +503,10 @@ pub fn resume_line(env: &dyn Environment, summary: &SessionSummary) -> Option<Te
 /// Asks the harness to compact the session: Claude Code takes `/compact` as a prompt of a
 /// resumed session. Other harnesses do it from their own interface.
 pub fn compact_in_terminal(env: &dyn Environment, summary: &SessionSummary) -> io::Result<()> {
+    // A new session the harness has not named yet has no history to compact.
+    if summary.key.id.is_empty() {
+        return Ok(());
+    }
     match summary.key.harness {
         HarnessKind::Claude => {
             let args = vec!["--resume".to_owned(), summary.key.id.clone(), "/compact".to_owned()];
