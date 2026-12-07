@@ -88,12 +88,13 @@ fn remote_path(path: &str) -> String {
     }
 }
 
-/// What a harness turn gets before it starts on a host: the runtime folder and the session
-/// bus of the user, which a non-interactive SSH connection does not set. A desktop keyring
-/// (libsecret, gnome-keyring) is reached over that bus, so without them a harness that keeps
-/// its login there reads as signed out.
-fn keyring_env_prefix() -> &'static str {
-    r#"if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then export XDG_RUNTIME_DIR="/run/user/$(id -u)"; fi; if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; fi; "#
+/// What a harness turn gets before it starts on a host: the runtime folder, the session
+/// bus of the user, and the desktop keyring control socket when present. A non-interactive
+/// SSH connection does not set them, and `agy` also switches to empty file-based token
+/// storage whenever it sees `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` — unsetting them when
+/// the desktop keyring socket is live lets `agy` read the user's keyring sign-in instead.
+pub fn keyring_env_prefix() -> &'static str {
+    r#"if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then export XDG_RUNTIME_DIR="/run/user/$(id -u)"; fi; if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; fi; if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/keyring/control" ]; then if [ -z "${GNOME_KEYRING_CONTROL:-}" ]; then export GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"; fi; unset SSH_CONNECTION SSH_CLIENT SSH_TTY; fi; "#
 }
 
 /// The remote script of an interactive start. An empty `program` is the login shell of the
@@ -1017,10 +1018,17 @@ impl Environment for SshEnvironment {
         if let Some(cwd) = cwd {
             script.push_str(&format!("cd {} && ", remote_path(cwd)));
         }
-        script.push_str(&shell_quote(program));
+        let mut command = shell_quote(program);
         for arg in args {
-            script.push(' ');
-            script.push_str(&shell_quote(arg));
+            command.push(' ');
+            command.push_str(&shell_quote(arg));
+        }
+        // `agy` (for model listing, etc.) uses the desktop keyring only in a subshell with
+        // the keyring env and without SSH_CONNECTION, leaving the persistent shell intact.
+        if program == "agy" || program.ends_with("/agy") {
+            script.push_str(&format!("({}exec {command})", keyring_env_prefix()));
+        } else {
+            script.push_str(&command);
         }
         self.script(&script)
     }
@@ -1192,6 +1200,8 @@ mod tests {
         assert!(script.contains(r#"export XDG_RUNTIME_DIR="/run/user/$(id -u)""#), "{script}");
         assert!(script.contains(r#"export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus""#), "{script}");
         assert!(script.contains(r#"[ -S "$XDG_RUNTIME_DIR/bus" ]"#), "{script}");
+        assert!(script.contains(r#"[ -S "$XDG_RUNTIME_DIR/keyring/control" ]"#), "{script}");
+        assert!(script.contains("unset SSH_CONNECTION SSH_CLIENT SSH_TTY"), "{script}");
         let env_at = script.find("export XDG_RUNTIME_DIR").unwrap();
         let run_at = script.find("exec \"${SHELL:-sh}\"").unwrap();
         assert!(env_at < run_at, "the setup comes before the harness: {script}");

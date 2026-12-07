@@ -1997,8 +1997,17 @@ impl Shell {
             .flex_col()
             .text_size(px(13.5))
             .relative()
-            .when(self.composer.text.is_empty() && !focused && ghost.is_none(), |this| {
-                this.child(div().text_color(theme.text_muted).child(placeholder))
+            .when(self.composer.text.is_empty() && ghost.is_none(), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .line_height(px(20.))
+                        .text_color(theme.text_muted)
+                        .child(placeholder),
+                )
             })
             .children(ghost_shown)
             .when(!self.composer.text.is_empty() || focused, |this| {

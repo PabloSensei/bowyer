@@ -18,8 +18,8 @@ use crate::mission::{CardLine, ToolState, activity, card_lines, growth, last_tur
 
 /// Cards shown at most.
 const CARDS: usize = 9;
-/// Lines a card keeps: it shows its end and scrolls back through the rest.
-const LINES: usize = 100;
+/// Lines a tail-read card keeps: it shows its end and scrolls back through the rest.
+const LINES: usize = 500;
 /// Bars of a card's activity.
 const SPARK: usize = 28;
 /// How long a finished turn of the window stays as a card once the window forgets it.
@@ -92,6 +92,8 @@ enum Stall {
 /// The end of a session elsewhere, as last read.
 struct Preview {
     modified: Option<std::time::SystemTime>,
+    updated_ms: i64,
+    size: u64,
     lines: Vec<CardLine>,
     context: Option<(u64, Option<u64>)>,
     /// What the last turn cost.
@@ -197,9 +199,9 @@ impl Shell {
                 CardState::Working
             };
             let running = matches!(state, CardState::Working | CardState::Waiting);
-            let mut lines = run.turn.as_ref().map(|turn| card_lines(turn, LINES, running)).unwrap_or_default();
-            if !lines.iter().any(|line| matches!(line, CardLine::Prompt(_))) && !run.spec.prompt.trim().is_empty() && lines.len() < LINES {
-                lines.insert(0, CardLine::Prompt(model::shorten(&run.spec.prompt.split_whitespace().collect::<Vec<_>>().join(" "), 320)));
+            let mut lines = run.turn.as_ref().map(|turn| card_lines(turn, usize::MAX, running)).unwrap_or_default();
+            if !lines.iter().any(|line| matches!(line, CardLine::Prompt(_))) && !run.spec.prompt.trim().is_empty() {
+                lines.insert(0, CardLine::Prompt(crate::mission::plain(&run.spec.prompt, usize::MAX)));
             }
             let model_name = run.turn.as_ref().and_then(|turn| turn.model.clone()).or_else(|| run.model.clone());
             cards.push(Card {
@@ -325,6 +327,7 @@ impl Shell {
     /// Once a second: each card's activity, and the ends of the sessions elsewhere.
     fn sample_mission(&mut self, cx: &mut Context<Self>) {
         let cards = self.mission_cards();
+        let envs: HashMap<EnvId, _> = cards.iter().filter_map(|card| self.env_for(&card.key.env).map(|env| (card.key.env.clone(), env))).collect();
         let Some(mission) = &mut self.mission else { return };
         mission.sampled = Some(Instant::now());
         mission.moving = cards.iter().any(|card| matches!(card.state, CardState::Working | CardState::Waiting));
@@ -345,60 +348,89 @@ impl Shell {
         if mission.reading {
             return;
         }
-        // The ends of Claude Code and Codex sessions at work in a terminal of this computer.
-        type Known = (Option<std::time::SystemTime>, usize, HashMap<String, usize>, u64);
-        type Wanted = (SessionKey, String, Option<Known>, bool);
-        let wanted: Vec<Wanted> = cards
+        // The ends of sessions at work outside the window's active turns.
+        struct Known {
+            modified: Option<std::time::SystemTime>,
+            updated_ms: i64,
+            size: u64,
+            activity: usize,
+            seen: HashMap<String, usize>,
+            span: u64,
+        }
+        let wanted: Vec<_> = cards
             .iter()
-            .filter(|card| {
-                matches!(card.id, CardId::Session(_)) && card.key.env.is_local() && matches!(card.key.harness, HarnessKind::Claude | HarnessKind::Codex)
-            })
+            .filter(|card| matches!(card.id, CardId::Session(_)) && history::source_for(&card.key.harness).is_some())
             .filter_map(|card| {
-                let summary = self.summaries.iter().find(|summary| summary.key == card.key)?;
-                let known = mission.previews.get(&card.key).map(|preview| (preview.modified, preview.activity, preview.seen.clone(), preview.span));
-                Some((card.key.clone(), summary.source.path.clone(), known, matches!(card.state, CardState::Working | CardState::Waiting)))
+                let summary = self.summaries.iter().find(|summary| summary.key == card.key)?.clone();
+                let env = envs.get(&card.key.env)?.clone();
+                let known = mission.previews.get(&card.key).map(|preview| Known {
+                    modified: preview.modified,
+                    updated_ms: preview.updated_ms,
+                    size: preview.size,
+                    activity: preview.activity,
+                    seen: preview.seen.clone(),
+                    span: preview.span,
+                });
+                Some((summary, env, known, matches!(card.state, CardState::Working | CardState::Waiting)))
             })
             .collect();
         mission.previews.retain(|key, _| cards.iter().any(|card| card.key == *key));
         if wanted.is_empty() {
             return;
         }
+        let cache = self.cache_dir.join("remote");
         mission.reading = true;
         let task = cx.background_spawn(async move {
             let mut read = Vec::new();
-            for (key, path, known, working) in wanted {
-                let Ok(meta) = std::fs::metadata(&path) else { continue };
-                let modified = meta.modified().ok();
-                if modified.is_some() && known.as_ref().is_some_and(|(at, ..)| *at == modified) {
-                    continue;
-                }
-                let (before, seen, span_before) = known.map(|(_, before, seen, span)| (before, seen, span)).unwrap_or((0, HashMap::new(), TAIL));
-                let size = meta.len();
-                let mut span = span_before;
-                let transcript = loop {
-                    let Ok(bytes) = read_tail(&path, size, span) else { break None };
-                    let text = String::from_utf8_lossy(&bytes);
-                    let transcript = match key.harness {
-                        HarnessKind::Codex => history::codex_tail(&text),
-                        _ => history::claude_tail(&text, size > span),
-                    };
-                    if span >= size || span >= MAX_TAIL || card_lines(&transcript, LINES, false).len() >= LINES {
-                        break Some(transcript);
+            for (summary, env, known, working) in wanted {
+                let key = summary.key.clone();
+                let tail_reader = key.env.is_local() && matches!(key.harness, HarnessKind::Claude | HarnessKind::Codex);
+                let (modified, transcript, span, span_before) = if tail_reader {
+                    let Ok(meta) = std::fs::metadata(&summary.source.path) else { continue };
+                    let modified = meta.modified().ok();
+                    if modified.is_some() && known.as_ref().is_some_and(|k| k.modified == modified) {
+                        continue;
                     }
-                    span = (span * 4).min(MAX_TAIL);
+                    let span_before = known.as_ref().map_or(TAIL, |k| k.span);
+                    let size = meta.len();
+                    let mut span = span_before;
+                    let transcript = loop {
+                        let Ok(bytes) = read_tail(&summary.source.path, size, span) else { break None };
+                        let text = String::from_utf8_lossy(&bytes);
+                        let transcript = match key.harness {
+                            HarnessKind::Codex => history::codex_tail(&text),
+                            _ => history::claude_tail(&text, size > span),
+                        };
+                        if span >= size || span >= MAX_TAIL || card_lines(&transcript, LINES, false).len() >= LINES {
+                            break Some(transcript);
+                        }
+                        span = (span * 4).min(MAX_TAIL);
+                    };
+                    (modified, transcript, span, span_before)
+                } else {
+                    if known.as_ref().is_some_and(|k| k.updated_ms == summary.updated_ms && k.size == summary.source.size) {
+                        continue;
+                    }
+                    let Some(source) = history::source_for(&key.harness) else { continue };
+                    let transcript = source.load(&*env, &summary, &cache).ok();
+                    (None, transcript, 0, 0)
                 };
                 let Some(transcript) = transcript else { continue };
+                let (before, seen) = known.map(|k| (k.activity, k.seen)).unwrap_or((0, HashMap::new()));
                 let window = transcript.model.as_deref().and_then(model::window_of);
                 let (grown, seen_now) = growth(&transcript, &seen);
                 // The first read is where the card starts counting from; a longer read brings
                 // older entries, which are not new.
                 let activity = if seen.is_empty() || span != span_before { before } else { before + grown };
                 let turn = last_turn_usage(&transcript);
+                let keep = if tail_reader { LINES } else { usize::MAX };
                 read.push((
                     key,
                     Preview {
                         modified,
-                        lines: card_lines(&transcript, LINES, working),
+                        updated_ms: summary.updated_ms,
+                        size: summary.source.size,
+                        lines: card_lines(&transcript, keep, working),
                         context: transcript.last_usage.map(|usage| (usage.context(), window)),
                         cost: (!turn.is_empty()).then(|| model::pricing::session_cost(&turn).0),
                         activity,
@@ -730,7 +762,10 @@ impl Shell {
         let question = card.question.then(|| {
             div().p(px(8.)).rounded(px(8.)).border_1().border_color(theme.warning_mark).text_color(theme.warning_mark).child(t("mission.question")).into_any_element()
         });
-        let elsewhere = (card.lines.is_empty() && card.updated_ms.is_some()).then(|| {
+        let elsewhere = (card.lines.is_empty()
+            && card.updated_ms.is_some()
+            && !self.mission.as_ref().is_some_and(|mission| mission.reading || mission.previews.contains_key(&card.key)))
+        .then(|| {
             div().text_color(theme.text_muted).text_size(px(12.)).child(t("mission.elsewhere")).into_any_element()
         });
         let log = div()

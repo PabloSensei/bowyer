@@ -2,6 +2,7 @@
 //! so Ctrl+A, the shift keys, Backspace and the clipboard behave the same everywhere.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -934,20 +935,29 @@ pub fn text_field_wrapped(
         .when(show_caret, |this| {
             // Painted after the text, which has its layout by then.
             this.child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let at = layout.position_for_index(caret_at).unwrap_or(bounds.origin);
-                        window.paint_quad(fill(
-                            Bounds::new(at, size(px(1.5), px(line_height))),
-                            caret_color,
-                        ));
-                    },
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let at = layout.position_for_index(caret_at).unwrap_or(bounds.origin);
+                                window.paint_quad(fill(
+                                    Bounds::new(at, size(px(1.5), px(line_height))),
+                                    caret_color,
+                                ));
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .with_animation(
+                        "text-field-wrapped-caret",
+                        caret_animation(),
+                        |this, delta| this.opacity(delta),
+                    ),
             )
         })
         .into_any_element();
@@ -1145,15 +1155,41 @@ fn segment(
         .into_any_element()
 }
 
+/// Caret opacity across a normalized blink cycle `[0, 1]`. Starts at `1.0` so reduced
+/// motion and headless tests see a steady visible caret, then fades smoothly off and back.
+fn caret_blink_opacity(delta: f32) -> f32 {
+    let d = delta.clamp(0.0, 1.0);
+    let raw = if d < 0.45 {
+        1.0
+    } else if d < 0.55 {
+        1.0 - (d - 0.45) / 0.10
+    } else if d < 0.90 {
+        0.0
+    } else {
+        (d - 0.90) / 0.10
+    };
+    raw.clamp(0.0, 1.0)
+}
+
+fn caret_animation() -> Animation {
+    Animation::new(Duration::from_millis(1060))
+        .repeat_synced()
+        .with_easing(caret_blink_opacity)
+        .with_max_fps(24.0)
+}
+
 fn caret(color: Hsla, height: f32, name: Option<&'static str>) -> AnyElement {
+    let id = ElementId::Name(name.unwrap_or("text-field-caret").into());
     div()
         .flex_none()
         .w(px(1.5))
         .h(px(height))
+        .rounded(px(0.75))
         .bg(color)
         .when_some(name, |this, name| {
             this.debug_selector(move || format!("{name}-caret"))
         })
+        .with_animation(id, caret_animation(), |this, delta| this.opacity(delta))
         .into_any_element()
 }
 
@@ -1497,5 +1533,17 @@ mod tests {
         assert!(field.key(&press("left", None, shift()), false));
         assert!(field.key(&press("delete", None, Modifiers::default()), false));
         assert_eq!(field.text, "ab");
+    }
+
+    #[test]
+    fn caret_blink_starts_visible_and_pulses_in_unit_range() {
+        assert_eq!(super::caret_blink_opacity(0.0), 1.0);
+        assert_eq!(super::caret_blink_opacity(0.25), 1.0);
+        assert_eq!(super::caret_blink_opacity(0.70), 0.0);
+        assert_eq!(super::caret_blink_opacity(1.0), 1.0);
+        for step in 0..=20 {
+            let v = super::caret_blink_opacity(step as f32 / 20.0);
+            assert!((0.0..=1.0).contains(&v), "{v}");
+        }
     }
 }

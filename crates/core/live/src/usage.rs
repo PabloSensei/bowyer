@@ -49,7 +49,8 @@ fn command(name: &str, args: &[&str], local: bool) -> (String, Vec<String>) {
     } else {
         // The arguments are plain words: no quoting needed inside the login shell.
         let line = std::iter::once(name.to_owned()).chain(args).collect::<Vec<_>>().join(" ");
-        let script = format!("umask 077; d=\"$HOME/{HOST_FOLDER}\"; mkdir -p \"$d\" && cd \"$d\" && exec \"${{SHELL:-sh}}\" -lc \"$1\"");
+        let keyring = if name == "agy" { envs::keyring_env_prefix() } else { "" };
+        let script = format!("umask 077; d=\"$HOME/{HOST_FOLDER}\"; mkdir -p \"$d\" && cd \"$d\" && {keyring}exec \"${{SHELL:-sh}}\" -lc \"$1\"");
         ("sh".into(), vec!["-c".into(), script, "sh".into(), line])
     }
 }

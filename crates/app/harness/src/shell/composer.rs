@@ -815,9 +815,20 @@ impl Shell {
                         .px(px(10.))
                         .mx(px(4.))
                         .rounded(px(6.))
-                        .when(selected, |this| this.bg(theme.selection))
-                        .hover(|style| style.bg(theme.hover))
-                        .child(div().flex_none().font_family(super::MONO).text_size(px(12.5)).child(item.label.clone()))
+                        .when(selected, |this| {
+                            this.bg(theme.accent.opacity(0.18))
+                                .border_l_2()
+                                .border_color(theme.accent)
+                        })
+                        .when(!selected, |this| this.hover(|style| style.bg(theme.hover)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(super::MONO)
+                                .text_size(px(12.5))
+                                .when(selected, |this| this.text_color(theme.accent).font_weight(FontWeight::SEMIBOLD))
+                                .child(item.label.clone()),
+                        )
                         .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(theme.text_muted).child(item.detail.clone()))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             if let Some(completion) = &mut this.completion {

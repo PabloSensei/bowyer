@@ -946,6 +946,7 @@ pub struct Shell {
 
     renaming: Option<(RenameTarget, TextField)>,
     rename_focus: FocusHandle,
+    rename_scroll: ScrollHandle,
     /// The dialog of a new session, when open.
     new_session: Option<new_session::NewSession>,
 
@@ -1262,6 +1263,7 @@ impl Shell {
             find_bar: find_bar::FindBar::new(cx.focus_handle()),
             renaming: None,
             rename_focus: cx.focus_handle(),
+            rename_scroll: ScrollHandle::new(),
             new_session: None,
             selected: None,
             history: SessionHistory::default(),
@@ -2935,6 +2937,7 @@ impl Shell {
         let mut field = TextField::from_text(row.label.to_string());
         field.select_all();
         self.renaming = Some((target, field));
+        self.rename_scroll = ScrollHandle::new();
         self.rename_focus.focus(window, cx);
         cx.notify();
     }
@@ -2973,6 +2976,15 @@ impl Shell {
                 if let Some((_, field)) = &mut self.renaming
                     && field.key_with_clipboard(event, false, cx)
                 {
+                    if !field.has_selection() {
+                        let max = self.rename_scroll.max_offset().x;
+                        if max > px(0.) {
+                            let ratio = if field.text.is_empty() { 0. } else { field.caret() as f32 / field.text.len() as f32 };
+                            self.rename_scroll.set_offset(point(-max * ratio, px(0.)));
+                        }
+                    } else {
+                        self.rename_scroll.set_offset(point(px(0.), px(0.)));
+                    }
                     cx.notify();
                 }
             }
@@ -3628,17 +3640,29 @@ impl Shell {
             .border_1()
             .border_color(if focused { theme.accent } else { theme.border })
             .child(icon("general/search", &theme))
-            .child(if self.search.text.is_empty() && !focused {
-                div().text_color(theme.text_muted).child(format!("{}  ·  Ctrl+K", t("search"))).into_any_element()
-            } else {
+            .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_1()
                     .items_center()
                     .min_w_0()
-                    .children(text_field_children(&self.search, theme.text, theme.text, text_selection(&theme), theme.caret, 16., focused))
-                    .into_any_element()
-            })
+                    .overflow_hidden()
+                    .when(self.search.text.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .whitespace_nowrap()
+                                .text_color(theme.text_muted)
+                                .child(format!("{}  ·  Ctrl+K", t("search"))),
+                        )
+                    })
+                    .when(!self.search.text.is_empty() || focused, |this| {
+                        this.children(text_field_children(&self.search, theme.text, theme.text, text_selection(&theme), theme.caret, 16., focused))
+                    }),
+            )
             .when(!self.search.text.is_empty(), |this| {
                 this.child(
                     div()
@@ -3928,12 +3952,24 @@ impl Shell {
                 .items_center()
                 .flex_1()
                 .min_w_0()
-                .px(px(4.))
+                .h(px(22.))
+                .px(px(5.))
                 .rounded(px(4.))
                 .bg(theme.editor_bg)
                 .border_1()
                 .border_color(theme.accent)
-                .children(text_field_children(field, theme.text, theme.text, text_selection(&theme), theme.caret, 16., self.rename_focus.is_focused(window)))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("rename-scroll")
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&self.rename_scroll)
+                        .children(text_field_children(field, theme.text, theme.text, text_selection(&theme), theme.caret, 15., self.rename_focus.is_focused(window))),
+                )
                 .into_any_element(),
             None if unread => div()
                 .flex()

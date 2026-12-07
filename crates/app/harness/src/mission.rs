@@ -21,13 +21,8 @@ pub enum CardLine {
     Notice(String),
 }
 
-/// The longest a message or an earlier answer of a card gets.
-const TEXT: usize = 400;
-/// The longest the last answer gets: it is what the user looks for.
-const LAST_TEXT: usize = 1500;
-
 /// Text as a card shows it: its lines kept, Markdown marks dropped (`**`, `` ` ``, headings),
-/// empty lines folded, shortened.
+/// empty lines folded, optionally shortened (`usize::MAX` keeps all text).
 pub fn plain(text: &str, max: usize) -> String {
     let mut lines: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -45,7 +40,8 @@ pub fn plain(text: &str, max: usize) -> String {
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
-    model::shorten(&lines.join("\n"), max)
+    let joined = lines.join("\n");
+    if max == usize::MAX { joined } else { model::shorten(&joined, max) }
 }
 
 /// Whitespace folded to single spaces, shortened.
@@ -82,8 +78,8 @@ pub fn card_lines(transcript: &Transcript, keep: usize, live: bool) -> Vec<CardL
         }
         for block in &entry.blocks {
             let line = match (entry.role, block) {
-                (Role::User, Block::Text { text }) if !text.trim().is_empty() => CardLine::Prompt(plain(text, TEXT)),
-                (Role::Assistant, Block::Text { text }) if !text.trim().is_empty() => CardLine::Text(plain(text, LAST_TEXT)),
+                (Role::User, Block::Text { text }) if !text.trim().is_empty() => CardLine::Prompt(plain(text, usize::MAX)),
+                (Role::Assistant, Block::Text { text }) if !text.trim().is_empty() => CardLine::Text(plain(text, usize::MAX)),
                 (_, Block::ToolCall { name, input, result, .. }) => {
                     let state = match result {
                         Some(result) if result.is_error => ToolState::Failed,
@@ -97,15 +93,6 @@ pub fn card_lines(transcript: &Transcript, keep: usize, live: bool) -> Vec<CardL
                 _ => continue,
             };
             lines.push(line);
-        }
-    }
-    // Only the last answer stays long.
-    let last = lines.iter().rposition(|line| matches!(line, CardLine::Text(_)));
-    for (at, line) in lines.iter_mut().enumerate() {
-        if let CardLine::Text(text) = line
-            && Some(at) != last
-        {
-            *text = model::shorten(text, TEXT);
         }
     }
     let skip = lines.len().saturating_sub(keep);
@@ -249,7 +236,7 @@ mod tests {
         assert_eq!(turn[0].1.output, 15);
     }
 
-    /// A card shows an answer's lines without Markdown marks; only the last answer stays long.
+    /// A card shows answers' lines without Markdown marks and without truncating their text.
     #[test]
     fn answers_keep_their_lines_without_marks() {
         assert_eq!(plain("**Why:**\n\n\n- the `tail` was short\n  - nested\n## Next\n", 100), "Why:\n\n- the tail was short\n  - nested\nNext");
@@ -266,7 +253,7 @@ mod tests {
             CardLine::Text(text) => text.chars().count(),
             _ => 0,
         };
-        assert!(size(&lines[0]) <= 401 && size(&lines[1]) > 900, "{} {}", size(&lines[0]), size(&lines[1]));
+        assert!(size(&lines[0]) > 900 && size(&lines[1]) > 900, "{} {}", size(&lines[0]), size(&lines[1]));
     }
 
     #[test]

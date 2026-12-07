@@ -318,6 +318,7 @@ impl Shell {
             .bg(theme.editor_bg)
             .border_1()
             .border_color(if focused { theme.accent } else { theme.border })
+            .overflow_hidden()
             .cursor_text()
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.find_bar.focus.focus(window, cx);
