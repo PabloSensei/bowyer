@@ -169,6 +169,8 @@ impl Shell {
                 own.to_string_lossy().into_owned()
             });
             if harness == HarnessKind::Antigravity {
+                // The probe holds the CLI's updater lock: the check would open a window.
+                let _quiet = super::antigravity::without_update_check(&*env);
                 // Started without a shell here: a shell could turn "/usage" into a path.
                 let (program, args) = live::usage::antigravity_command(local);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();

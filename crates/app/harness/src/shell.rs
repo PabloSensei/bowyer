@@ -31,6 +31,7 @@ use crate::markdown::{Inline, MdBlock, Rich};
 
 mod composer;
 mod auto_compact;
+mod antigravity;
 mod replies;
 pub(crate) use composer::picture_of_base64;
 mod change_tree;
@@ -3890,6 +3891,7 @@ impl Shell {
                     .gap(px(10.))
                     .min_w_0()
                     .child(env_badge(&summary.key.env, &theme))
+                    .children(project_badge(summary.cwd.as_deref(), &theme))
                     .children(worktree_chip)
                     .child(badge(&summary.key.harness, harness_color(&summary.key.harness)))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).truncate().child(title))
@@ -4862,6 +4864,35 @@ fn env_badge(env: &model::EnvId, theme: &Theme) -> impl IntoElement + use<> {
         .child(icon_sized(icon_name, 12., theme))
         .child(label)
         .tooltip(move |_, cx| tooltip(tip.clone(), None, cx))
+}
+
+/// The project the open session runs in, shown next to its machine; hovering reveals the
+/// full folder path.
+fn project_badge(cwd: Option<&str>, theme: &Theme) -> Option<impl IntoElement + use<>> {
+    let cwd = cwd.filter(|cwd| !cwd.is_empty())?;
+    let root = library::project_root(cwd).0;
+    let name = library::project_label(root);
+    let label = if name.is_empty() { root.to_owned() } else { name };
+    let tip = cwd.to_owned();
+    let color = theme.text_secondary;
+    Some(
+        div()
+            .id("session-project")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .px(px(7.))
+            .py(px(2.))
+            .rounded(px(5.))
+            .bg(color.opacity(0.14))
+            .text_color(color)
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(icon_sized("general/folder", 12., theme))
+            .child(label)
+            .tooltip(move |_, cx| tooltip(tip.clone(), None, cx)),
+    )
 }
 
 /// The space at the end of a tree row: the counts and times stay clear of the scrollbar.

@@ -109,13 +109,57 @@ pub(super) fn install_command(harness: &HarnessKind, windows: bool) -> Option<&'
     })
 }
 
+/// Normalizes a project root path for display and launching: trims trailing separators,
+/// and uses backslashes on Windows drive paths (`C:/...` -> `C:\...`) so one folder has
+/// one spelling.
+fn canonical_root(cwd: &str) -> String {
+    let root = library::project_root(cwd).0.trim_end_matches(['/', '\\']);
+    if root.as_bytes().get(1) == Some(&b':') { root.replace('/', "\\") } else { root.to_owned() }
+}
+
+/// The projects of an environment, the most recent first: the folder each session began
+/// in, a worktree counted as its repository. One folder appears once even when different
+/// harnesses spelled its separators or (on Windows) its case differently.
+fn collect_projects(summaries: &[model::SessionSummary], env: &EnvId) -> Vec<(String, String)> {
+    let mut latest: HashMap<String, (String, i64)> = HashMap::new();
+    for summary in summaries.iter().filter(|s| &s.key.env == env) {
+        let Some(cwd) = summary.cwd.as_deref().filter(|cwd| !cwd.is_empty()) else { continue };
+        let root = canonical_root(cwd);
+        if root.is_empty() {
+            continue;
+        }
+        let key = library::folder_key(&root);
+        latest
+            .entry(key)
+            .and_modify(|(kept, at)| {
+                if summary.updated_ms > *at {
+                    *kept = root.clone();
+                    *at = summary.updated_ms;
+                }
+            })
+            .or_insert((root, summary.updated_ms));
+    }
+    let mut projects: Vec<(String, i64)> = latest.into_values().collect();
+    projects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    projects
+        .into_iter()
+        .take(PROJECTS_SHOWN)
+        .map(|(root, _)| (library::project_label(&root), root))
+        .collect()
+}
+
 impl Shell {
     /// Opens the dialog, in the environment and harness of the open session when there is
     /// one.
     pub(super) fn open_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let env = self.open.as_ref().map_or_else(EnvId::local, |open| open.summary.key.env.clone());
         let harness = self.open.as_ref().map(|open| open.summary.key.harness.clone()).filter(|h| HARNESSES.contains(h)).unwrap_or(HarnessKind::Claude);
-        let place = self.open.as_ref().and_then(|open| open.summary.cwd.as_deref()).map(|cwd| Place::Project(library::project_root(cwd).0.to_owned()));
+        let place = self
+            .open
+            .as_ref()
+            .and_then(|open| open.summary.cwd.as_deref())
+            .filter(|cwd| !cwd.is_empty())
+            .map(|cwd| Place::Project(canonical_root(cwd)));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         self.new_session = Some(NewSession { env: env.clone(), harness, place, path: TextField::from_text(""), error: None, busy: None, focus, own_branch: false });
@@ -152,23 +196,7 @@ impl Shell {
     /// The projects of an environment, the most recent first: the folder each session began
     /// in, a worktree counted as its repository.
     fn projects_of(&self, env: &EnvId) -> Vec<(String, String)> {
-        let mut latest: HashMap<String, i64> = HashMap::new();
-        for summary in self.summaries.iter().filter(|s| &s.key.env == env) {
-            let Some(cwd) = summary.cwd.as_deref().filter(|cwd| !cwd.is_empty()) else { continue };
-            let root = library::project_root(cwd).0.trim_end_matches(['/', '\\']).to_owned();
-            let at = latest.entry(root).or_insert(0);
-            *at = (*at).max(summary.updated_ms);
-        }
-        let mut projects: Vec<(String, i64)> = latest.into_iter().collect();
-        projects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        projects
-            .into_iter()
-            .take(PROJECTS_SHOWN)
-            .map(|(root, _)| {
-                let name = root.rsplit(['/', '\\']).next().unwrap_or(&root).to_owned();
-                (name, root)
-            })
-            .collect()
+        collect_projects(&self.summaries, env)
     }
 
     /// Opens the folder picker of the system for a folder of this computer.
@@ -446,7 +474,7 @@ impl Shell {
             .max_h(px(220.))
             .overflow_y_scroll()
             .children(projects.into_iter().map(|(name, root)| {
-                let chosen = place.as_ref() == Some(&Place::Project(root.clone()));
+                let chosen = matches!(&place, Some(Place::Project(selected)) if library::folder_key(selected) == library::folder_key(&root));
                 let target = root.clone();
                 option(SharedString::from(format!("new-project-{root}")), chosen)
                     .child(div().flex_none().child(name))
@@ -614,9 +642,47 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use model::HarnessKind;
+    use model::{EnvId, HarnessKind, SessionKey, SessionSummary, SourceStamp};
 
-    use super::{Place, install_command, own_branch_for};
+    use super::{Place, collect_projects, install_command, own_branch_for};
+
+    fn summary_at(id: &str, cwd: &str, updated_ms: i64) -> SessionSummary {
+        SessionSummary {
+            key: SessionKey { env: EnvId::local(), harness: HarnessKind::Claude, id: id.into() },
+            title: id.into(),
+            cwd: Some(cwd.into()),
+            created_ms: updated_ms,
+            updated_ms,
+            first_prompt: None,
+            first_attachment: false,
+            parent: None,
+            source: SourceStamp { path: format!("/{id}"), size: 0, modified_ms: updated_ms },
+            git_branch: None,
+            model: None,
+            turn: None,
+        }
+    }
+
+    /// One folder appears once even when harnesses recorded `/` and `\` or different case
+    /// on Windows, and the newest timestamp across all spellings sets its order.
+    #[test]
+    fn projects_are_deduplicated_across_separators_and_case() {
+        let summaries = vec![
+            summary_at("a", r"C:\Users\alice\work\alpha", 100),
+            summary_at("b", "C:/Users/alice/work/alpha/", 300),
+            summary_at("c", r"c:\users\alice\work\alpha\.bowyer-worktrees\task-1", 200),
+            summary_at("d", r"C:\Users\alice\work\beta", 250),
+            summary_at("e", "C:/Users/alice/work/beta", 150),
+        ];
+        let projects = collect_projects(&summaries, &EnvId::local());
+        assert_eq!(
+            projects,
+            vec![
+                ("alpha".to_owned(), r"C:\Users\alice\work\alpha".to_owned()),
+                ("beta".to_owned(), r"C:\Users\alice\work\beta".to_owned()),
+            ]
+        );
+    }
 
     /// The switch of a branch of its own is hidden for a new folder; its old value must not
     /// make the session start in a worktree of whatever repository holds that folder.

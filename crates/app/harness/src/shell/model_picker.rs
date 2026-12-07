@@ -40,6 +40,8 @@ impl Shell {
         let Some(shared) = self.env_for(&env) else { return };
         self.model_lists.insert(key.clone(), ModelList::Loading);
         let task = cx.background_spawn(async move {
+            // A probe of Antigravity must not open the window its own updater would.
+            let _quiet = (harness == HarnessKind::Antigravity).then(|| super::antigravity::without_update_check(&*shared)).flatten();
             let output = if shared.id().is_local() {
                 let (path, prefix) = live::resolve_program(program).ok_or_else(|| std::io::Error::other(format!("{program} is not installed")))?;
                 let args: Vec<&str> = prefix.iter().map(String::as_str).chain(args.iter().copied()).collect();

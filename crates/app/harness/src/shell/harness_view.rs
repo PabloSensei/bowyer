@@ -110,6 +110,8 @@ pub(super) fn harnesses_in(env: &dyn envs::Environment) -> std::io::Result<Vec<(
             .iter()
             .filter_map(|harness| {
                 let (path, prefix) = live::resolve_program(&program(harness))?;
+                // A probe of Antigravity must not open the window its own updater would.
+                let _quiet = (harness == &HarnessKind::Antigravity).then(|| super::antigravity::without_update_check(env)).flatten();
                 let version = asks_version(harness)
                     .then(|| {
                         let args: Vec<&str> = prefix.iter().map(String::as_str).chain(["--version"]).collect();

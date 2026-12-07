@@ -152,7 +152,8 @@ impl TreeNode {
     }
 }
 
-fn project_label(cwd: &str) -> String {
+/// The last segment of a working folder, used as the project's short name.
+pub fn project_label(cwd: &str) -> String {
     cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(cwd).to_owned()
 }
 
@@ -182,7 +183,7 @@ pub fn project_root(cwd: &str) -> (&str, Option<&str>) {
 
 /// A folder in one spelling: `/` for separators, no trailing one, and lowercase for Windows
 /// paths, whose case does not matter.
-fn folder_key(path: &str) -> String {
+pub fn folder_key(path: &str) -> String {
     let plain = path.replace('\\', "/");
     let plain = plain.trim_end_matches('/');
     let windows = plain.as_bytes().get(1) == Some(&b':');
