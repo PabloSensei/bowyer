@@ -2668,6 +2668,18 @@ impl Shell {
                         }
                         this.load_retry = None;
                         this.ide = None;
+                        // An orchestrator session opened now hangs the children it started
+                        // in another harness under it at once, before the index catches up.
+                        let key = summary.key.clone();
+                        let mut kept: Vec<String> = this.started.iter().filter(|(parent, _)| parent == &key).map(|(_, title)| title.clone()).collect();
+                        let mut fresh = loaded.started.clone();
+                        kept.sort();
+                        fresh.sort();
+                        if kept != fresh {
+                            this.started.retain(|(parent, _)| parent != &key);
+                            this.started.extend(loaded.started.iter().cloned().map(|title| (key.clone(), title)));
+                            this.rebuild_rows();
+                        }
                         // The history now holds the finished turn kept on screen meanwhile.
                         this.runs.retain(|run| !run.finished);
                         // A turn the window still runs in this session shows after the history

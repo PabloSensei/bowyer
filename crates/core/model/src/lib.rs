@@ -154,7 +154,8 @@ pub struct SessionSummary {
     pub model: Option<String>,
     pub created_ms: i64,
     pub updated_ms: i64,
-    /// The session this one was forked from or runs under, such as a subagent.
+    /// The session this one was forked from or runs under, such as a subagent: its id in
+    /// the same harness, or the whole key (`env|harness|id`) of a session of another one.
     pub parent: Option<String>,
     pub source: SourceStamp,
     /// Where the last turn stands, as the end of the history tells.
@@ -820,18 +821,29 @@ impl Transcript {
     }
 
     /// The titles of the sessions this one started in a separate session of its host app
-    /// (the `start_session` tool of Claude's desktop app): the new session takes the title,
-    /// and nothing in its own history names the session that started it.
+    /// (the `start_session` tool of Claude's desktop app) or in an `opencode` command with
+    /// `--title` (a session of another harness): the new session takes the title, and
+    /// nothing in its own history names the session that started it.
     pub fn started_sessions(&self) -> Vec<String> {
         let mut titles: Vec<String> = Vec::new();
+        let mut keep = |title: &str| {
+            let title = title.trim();
+            if !title.is_empty() && !titles.iter().any(|known| known == title) {
+                titles.push(title.to_owned());
+            }
+        };
         for entry in &self.entries {
             for block in &entry.blocks {
-                if let Block::ToolCall { name, input, .. } = block
-                    && name.ends_with("start_session")
-                    && let Some(title) = input.get("title").and_then(Value::as_str).map(str::trim).filter(|title| !title.is_empty())
-                    && !titles.iter().any(|known| known == title)
+                let Block::ToolCall { name, input, .. } = block else { continue };
+                if name.ends_with("start_session")
+                    && let Some(title) = input.get("title").and_then(Value::as_str)
                 {
-                    titles.push(title.to_owned());
+                    keep(title);
+                }
+                if let Some(command) = command_of(input) {
+                    for title in command_titles(&command) {
+                        keep(&title);
+                    }
                 }
             }
         }
@@ -1075,6 +1087,113 @@ fn command_of(input: &Value) -> Option<String> {
     }
     let parts = input.get("command").or_else(|| input.get("CommandLine"))?.as_array()?;
     Some(parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+}
+
+/// The words of each command in a shell line: a pipeline or a chain (`|`, `;`, `&&`, `||`,
+/// a newline) starts a new one, and quotes hold theirs together, with `\"` escaped inside
+/// double quotes.
+fn command_segments(command: &str) -> Vec<Vec<String>> {
+    fn end_word(words: &mut Vec<String>, word: &mut String, started: &mut bool) {
+        if *started {
+            words.push(std::mem::take(word));
+            *started = false;
+        }
+    }
+    fn end_segment(segments: &mut Vec<Vec<String>>, words: &mut Vec<String>, word: &mut String, started: &mut bool) {
+        end_word(words, word, started);
+        if !words.is_empty() {
+            segments.push(std::mem::take(words));
+        }
+    }
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('"') => match ch {
+                '"' => quote = None,
+                // A backslash escapes a quote or another backslash here; before anything
+                // else it is part of the word, as in a Windows path.
+                '\\' => {
+                    let next = chars.next_if(|next| matches!(next, '"' | '\\'));
+                    word.push(next.unwrap_or('\\'));
+                    started = true;
+                }
+                _ => {
+                    word.push(ch);
+                    started = true;
+                }
+            },
+            Some(_) => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    word.push(ch);
+                    started = true;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    started = true;
+                }
+                '\\' => {
+                    let next = chars.next_if(|next| matches!(next, ' ' | '\t' | '"' | '\'' | '\\' | '|' | ';' | '&'));
+                    word.push(next.unwrap_or('\\'));
+                    started = true;
+                }
+                '|' | '&' | ';' | '\n' | '\r' => {
+                    if chars.peek() == Some(&ch) && matches!(ch, '|' | '&') {
+                        chars.next();
+                    }
+                    end_segment(&mut segments, &mut words, &mut word, &mut started);
+                }
+                c if c.is_whitespace() => end_word(&mut words, &mut word, &mut started),
+                c => {
+                    word.push(c);
+                    started = true;
+                }
+            },
+        }
+    }
+    end_segment(&mut segments, &mut words, &mut word, &mut started);
+    segments
+}
+
+/// Whether a command word runs the `opencode` CLI: the bare name, a path to it, or
+/// `opencode.exe`.
+fn runs_opencode(word: &str) -> bool {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    name == "opencode" || name.eq_ignore_ascii_case("opencode.exe")
+}
+
+/// The `--title` values of every `opencode` command in a shell line: `--title "x"`,
+/// `--title 'x'`, `--title=x` and the same without quotes.
+fn command_titles(command: &str) -> Vec<String> {
+    let mut titles: Vec<String> = Vec::new();
+    for segment in command_segments(command) {
+        let Some(first) = segment.first() else { continue };
+        if !runs_opencode(first) {
+            continue;
+        }
+        let mut words = segment.iter().skip(1);
+        while let Some(word) = words.next() {
+            let title = match word.strip_prefix("--title=") {
+                Some(title) => Some(title),
+                None if word == "--title" => words.next().map(String::as_str),
+                None => None,
+            };
+            if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty())
+                && !titles.iter().any(|known| known == title)
+            {
+                titles.push(title.to_owned());
+            }
+        }
+    }
+    titles
 }
 
 /// How much of a command's output a task keeps, for the detail under its row in the right
@@ -1375,6 +1494,43 @@ mod tests {
             id: "ses|1".into(),
         };
         assert_eq!(SessionKey::decode(&key.encode()), Some(key));
+    }
+
+    fn started_by_command(command: &str) -> Vec<String> {
+        Transcript {
+            entries: vec![entry(vec![call("Bash", json!({ "command": command }), None)])],
+            ..Default::default()
+        }
+        .started_sessions()
+    }
+
+    #[test]
+    fn opencode_run_titles_name_the_sessions_it_starts() {
+        assert_eq!(started_by_command("opencode run --title \"My task\" --model fast"), ["My task"]);
+        assert_eq!(started_by_command("opencode run --title 'Quoted task'"), ["Quoted task"]);
+        assert_eq!(started_by_command("C:\\tools\\opencode.exe run --title=Joined"), ["Joined"]);
+        assert_eq!(started_by_command("opencode run --title Plain"), ["Plain"]);
+        assert_eq!(started_by_command("opencode run --title \"  Padded  \" --quiet"), ["Padded"]);
+        assert_eq!(started_by_command("opencode run --title \"say \\\"hi\\\"\""), ["say \"hi\""]);
+        assert_eq!(
+            started_by_command("cd /w && opencode run --title \"First\" | tee log; opencode run --title 'Second'\n/usr/bin/opencode run --title=\"Third\" || true"),
+            ["First", "Second", "Third"]
+        );
+    }
+
+    #[test]
+    fn only_opencode_titles_are_sessions_and_each_is_kept_once() {
+        let transcript = Transcript {
+            entries: vec![entry(vec![
+                call("Bash", json!({ "command": "other-tool --title \"Not a session\"" }), None),
+                call("start_session", json!({ "title": "Desktop session" }), None),
+                call("Bash", json!({ "command": "opencode run --title \"Same\"" }), None),
+                call("Bash", json!({ "command": "opencode run --title=\"Same\"" }), None),
+                call("Bash", json!({ "command": "opencode run --title \"   \"" }), None),
+            ])],
+            ..Default::default()
+        };
+        assert_eq!(transcript.started_sessions(), ["Desktop session", "Same"]);
     }
 
     #[test]

@@ -310,7 +310,9 @@ fn sort_sessions(nodes: &mut [TreeNode], order: SortOrder, summaries: &HashMap<&
 
 /// Sessions started in separate sessions by another, with the parent they hang under: the
 /// session on the same host that started one with this title, the newest one begun before
-/// it. `started` lists each session that started others with the titles it gave.
+/// it. `started` lists each session that started others with the titles it gave. A parent
+/// of another harness is named by its whole key, as a bare id would be read in the child's
+/// harness.
 pub fn link_started(summaries: &[SessionSummary], started: &[(SessionKey, String)]) -> Vec<SessionSummary> {
     let by_key: HashMap<&SessionKey, &SessionSummary> = summaries.iter().map(|s| (&s.key, s)).collect();
     let mut parents: HashMap<(&str, &str), Vec<&SessionSummary>> = HashMap::new();
@@ -327,14 +329,38 @@ pub fn link_started(summaries: &[SessionSummary], started: &[(SessionKey, String
                 && let Some(candidates) = parents.get(&(summary.key.env.0.as_str(), summary.title.trim()))
                 && let Some(parent) = candidates
                     .iter()
-                    .filter(|parent| parent.key != summary.key && parent.key.harness == summary.key.harness && parent.created_ms <= summary.created_ms)
+                    .filter(|parent| parent.key != summary.key && parent.created_ms <= summary.created_ms)
                     .max_by_key(|parent| parent.created_ms)
             {
-                summary.parent = Some(parent.key.id.clone());
+                summary.parent = Some(if parent.key.harness == summary.key.harness {
+                    parent.key.id.clone()
+                } else {
+                    parent.key.encode()
+                });
             }
             summary
         })
         .collect()
+}
+
+/// The session `summary` hangs under when its parent is shown: the id of a session of its
+/// own environment and harness, or the whole key of a session of another harness.
+fn parent_key(
+    summary: &SessionSummary,
+    ids: &HashSet<(&model::EnvId, &model::HarnessKind, &str)>,
+    keys: &HashSet<SessionKey>,
+) -> Option<SessionKey> {
+    let parent = summary.parent.as_deref()?;
+    if let Some(key) = SessionKey::decode(parent)
+        && keys.contains(&key)
+    {
+        return Some(key);
+    }
+    ids.contains(&(&summary.key.env, &summary.key.harness, parent)).then(|| SessionKey {
+        env: summary.key.env.clone(),
+        harness: summary.key.harness.clone(),
+        id: parent.to_owned(),
+    })
 }
 
 /// The id of the group of pinned sessions, always first.
@@ -363,6 +389,7 @@ pub fn recent_group(summaries: &[SessionSummary], placements: &HashMap<SessionKe
         .collect();
     let ids: HashSet<(&model::EnvId, &model::HarnessKind, &str)> =
         visible.iter().map(|s| (&s.key.env, &s.key.harness, s.key.id.as_str())).collect();
+    let keys: HashSet<SessionKey> = visible.iter().map(|s| s.key.clone()).collect();
     // A session in a worktree hangs under the session of its repository, as in the tree.
     let in_roots = repository_sessions(&visible);
     let mut recent: Vec<&SessionSummary> = summaries
@@ -371,7 +398,7 @@ pub fn recent_group(summaries: &[SessionSummary], placements: &HashMap<SessionKe
         // A session the user filed in a folder is shown there, not under its parent.
         .filter(|s| {
             placements.get(&s.key).is_some_and(|p| p.folder.is_some())
-                || (!s.parent.as_deref().is_some_and(|parent| ids.contains(&(&s.key.env, &s.key.harness, parent))) && started_by(s, &in_roots).is_none())
+                || (parent_key(s, &ids, &keys).is_none() && started_by(s, &in_roots).is_none())
         })
         .collect();
     recent.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| b.created_ms.cmp(&a.created_ms)).then_with(|| a.key.cmp(&b.key)));
@@ -425,6 +452,7 @@ pub fn build_tree(
     // repository that was at work when they began.
     let ids: HashSet<(&model::EnvId, &model::HarnessKind, &str)> =
         visible.iter().map(|s| (&s.key.env, &s.key.harness, s.key.id.as_str())).collect();
+    let keys: HashSet<SessionKey> = visible.iter().map(|s| s.key.clone()).collect();
     let in_roots = repository_sessions(&visible);
     let mut children: HashMap<SessionKey, Vec<&SessionSummary>> = HashMap::new();
     let mut roots: Vec<&SessionSummary> = Vec::new();
@@ -435,12 +463,9 @@ pub fn build_tree(
             roots.push(summary);
             continue;
         }
-        match &summary.parent {
-            Some(parent) if ids.contains(&(&summary.key.env, &summary.key.harness, parent.as_str())) => {
-                let parent = SessionKey { env: summary.key.env.clone(), harness: summary.key.harness.clone(), id: parent.clone() };
-                children.entry(parent).or_default().push(summary);
-            }
-            _ => match started_by(summary, &in_roots) {
+        match parent_key(summary, &ids, &keys) {
+            Some(parent) => children.entry(parent).or_default().push(summary),
+            None => match started_by(summary, &in_roots) {
                 Some(parent) => children.entry(parent.key.clone()).or_default().push(summary),
                 None => roots.push(summary),
             },
@@ -1129,5 +1154,29 @@ mod tests {
         let tree = build_tree(&linked, &[], &HashMap::new(), SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
         let parent_node = tree[0].children.iter().find(|n| n.label == "Rust harness").unwrap();
         assert_eq!(parent_node.children[0].label, "Measure the memory");
+    }
+
+    /// A session started in another harness (`opencode run --title` from an Antigravity
+    /// session) hangs under its parent, even a pinned one, and is not repeated as recent.
+    #[test]
+    fn a_session_started_in_another_harness_hangs_under_its_parent() {
+        let mut parent = summary("p", "Plan", "/w", 10);
+        parent.key.harness = model::HarnessKind::Antigravity;
+        parent.created_ms = 10;
+        let mut child = summary("c", "Task", "/w", 20);
+        child.key.harness = model::HarnessKind::OpenCode;
+        child.created_ms = 20;
+        let other = summary("o", "Other work", "/w/web", 5);
+        let started = vec![(parent.key.clone(), "Task".to_owned())];
+        let linked = link_started(&[parent.clone(), child, other], &started);
+        assert_eq!(linked[1].parent.as_deref(), Some(parent.key.encode().as_str()));
+        let mut placements = HashMap::new();
+        placements.insert(parent.key.clone(), Placement { pinned: true, ..Default::default() });
+        let tree = build_tree(&linked, &[], &placements, SortOrder::Updated, Grouping::Project, &HashSet::new(), &HashSet::new());
+        assert_eq!(tree[0].kind, TreeNodeKind::Group(PINNED_GROUP.into()));
+        let pinned = tree[0].children.iter().find(|node| node.label == "Plan").unwrap();
+        assert_eq!(pinned.children.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["Task"]);
+        let recent = recent_group(&linked, &placements, 5, &HashSet::new()).unwrap();
+        assert_eq!(recent.children.iter().map(|node| node.label.as_str()).collect::<Vec<_>>(), ["Other work"]);
     }
 }

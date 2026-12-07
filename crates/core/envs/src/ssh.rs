@@ -88,6 +88,14 @@ fn remote_path(path: &str) -> String {
     }
 }
 
+/// What a harness turn gets before it starts on a host: the runtime folder and the session
+/// bus of the user, which a non-interactive SSH connection does not set. A desktop keyring
+/// (libsecret, gnome-keyring) is reached over that bus, so without them a harness that keeps
+/// its login there reads as signed out.
+fn keyring_env_prefix() -> &'static str {
+    r#"if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then export XDG_RUNTIME_DIR="/run/user/$(id -u)"; fi; if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; fi; "#
+}
+
 /// The remote script of an interactive start. An empty `program` is the login shell of the
 /// user; anything else runs inside a login shell, so the PATH finds harnesses npm installed.
 fn interactive_script(program: &str, args: &[&str]) -> String {
@@ -697,6 +705,7 @@ impl SshEnvironment {
         if let Some(cwd) = cwd {
             script.push_str(&format!("cd {} && ", remote_path(cwd)));
         }
+        script.push_str(keyring_env_prefix());
         script.push_str(&format!("d=\"$HOME/.cache/bowyer/runs\"; mkdir -p \"$d\" && chmod 700 \"$d\" && echo $$ > \"$d/{run}.pid\" && "));
         script.push_str(&interactive_script(program, args));
         let mut command = self.base_command();
@@ -735,7 +744,7 @@ impl SshEnvironment {
     }
 
     fn detached_run(&self, program: &str, args: &[&str], cwd: Option<&str>, run: &str, answered: bool) -> Command {
-        let mut harness = format!("exec {}", shell_quote(program));
+        let mut harness = format!("{}exec {}", keyring_env_prefix(), shell_quote(program));
         for arg in args {
             harness.push(' ');
             harness.push_str(&shell_quote(arg));
@@ -1171,6 +1180,24 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-i", "k"]));
         assert!(args.contains(&"-T".to_owned()));
         assert_eq!(args.last().unwrap(), r#"exec "${SHELL:-sh}" -lc 'exec claude -p'"#);
+    }
+
+    /// A harness turn over a non-interactive connection gets the runtime folder and the
+    /// session bus of the user, or a desktop keyring (libsecret, gnome-keyring) cannot be
+    /// reached and a harness that keeps its login there reads as signed out.
+    #[test]
+    fn a_headless_run_reaches_the_desktop_keyring() {
+        let command = SshEnvironment::new("vm").headless_run("agy", &["acp"], Some("~/work"), "17-44");
+        let script = command.get_args().last().unwrap().to_string_lossy().into_owned();
+        assert!(script.contains(r#"export XDG_RUNTIME_DIR="/run/user/$(id -u)""#), "{script}");
+        assert!(script.contains(r#"export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus""#), "{script}");
+        assert!(script.contains(r#"[ -S "$XDG_RUNTIME_DIR/bus" ]"#), "{script}");
+        let env_at = script.find("export XDG_RUNTIME_DIR").unwrap();
+        let run_at = script.find("exec \"${SHELL:-sh}\"").unwrap();
+        assert!(env_at < run_at, "the setup comes before the harness: {script}");
+        let run = SshEnvironment::new("vm").headless_run("agy", &["acp"], None, "17-44");
+        let script = run.get_args().last().unwrap().to_string_lossy().into_owned();
+        assert!(script.contains("export XDG_RUNTIME_DIR"), "a run without a folder sets it too: {script}");
     }
 
     fn words(command: &Command) -> Vec<String> {

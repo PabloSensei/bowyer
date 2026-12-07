@@ -168,6 +168,9 @@ const MIGRATIONS: &[&str] = &[
     // How full each window of a subscription's limits was when the window looked, per
     // account (`<env>|<harness>`): the history of the five-hour and weekly windows.
     "CREATE TABLE limit_samples (account TEXT NOT NULL, at_ms INTEGER NOT NULL, kind TEXT NOT NULL, percent REAL NOT NULL, PRIMARY KEY (account, at_ms, kind));",
+    // Orchestrators (Claude Code, Antigravity, Codex, Pi, DeepSeek) start OpenCode sessions
+    // with `opencode run --title`: they are indexed again so those titles are found.
+    "DELETE FROM indexed WHERE session_key NOT LIKE '%|opencode|%';",
 ];
 
 /// How long samples of the limits are kept.

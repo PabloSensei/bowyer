@@ -17,19 +17,23 @@
 //! result. A prompt is wrapped in `<USER_REQUEST>`.
 //!
 //! Titles and folders are in `conversation_summaries.db` (SQLite, opened read-only, only
-//! the table `conversation_summaries`); the IDE keeps none, and a host's is not read: there
-//! the title is the first prompt.
+//! the table `conversation_summaries`); the IDE keeps none. On a host `python3` opens the
+//! indexes there read-only and prints their rows as JSON, so no file is copied whole.
 //!
 //! Each conversation also has a database of its own, `conversations/<id>.db` (SQLite whose
 //! rows are protocol buffers). Of it only the table `gen_metadata` is read, one row per
 //! model call, for the model and the tokens of the call (see [`generation_of`]); the rest is
-//! not. Only on this computer, like the index. Written from the files of Antigravity 1.5 on
-//! the development machine; the tests use synthetic files.
+//! not. A host reads it the same way, one hex line a row. Written from the files of
+//! Antigravity 1.5 on the development machine; the tests use synthetic files.
+//!
+//! A prompt may bring pictures and files (`media`). They are read only when the
+//! conversation is opened, never while the list is built.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::Path;
 
+use base64::Engine as _;
 use envs::{Environment, FileMeta, ReadRange};
 use model::{
     Block, Entry, HarnessKind, Role, SessionKey, SessionSummary, SourceStamp, ToolKind, ToolResult,
@@ -118,6 +122,8 @@ pub fn merge_steps(sources: &[&[u8]]) -> Vec<Value> {
 
 pub struct Parsed {
     pub first_prompt: Option<String>,
+    /// The first prompt was only a picture or a file, with no text.
+    pub first_attachment: bool,
     pub created_ms: Option<i64>,
     pub updated_ms: Option<i64>,
     pub transcript: Transcript,
@@ -126,17 +132,30 @@ pub struct Parsed {
     pub answers: HashMap<i64, usize>,
     /// When each step was made, by step.
     pub times: HashMap<i64, i64>,
+    /// The pictures of the prompts, whose bytes are read when the conversation is opened.
+    pub media: Vec<PendingMedia>,
+}
+
+/// A picture of a user's prompt: its entry and block wait for the bytes, which only a load
+/// reads from the environment.
+pub struct PendingMedia {
+    pub entry: usize,
+    pub block: usize,
+    pub mime_type: String,
+    pub uri: String,
 }
 
 pub fn parse(steps: &[Value]) -> Parsed {
     let mut parsed = Parsed {
         first_prompt: None,
+        first_attachment: false,
         created_ms: None,
         updated_ms: None,
         transcript: Transcript::default(),
         turn: None,
         answers: HashMap::new(),
         times: HashMap::new(),
+        media: Vec::new(),
     };
     let transcript = &mut parsed.transcript;
     // The calls of the last model step that wait for their results, in order.
@@ -156,20 +175,54 @@ pub fn parse(steps: &[Value]) -> Parsed {
             ("USER_EXPLICIT", "USER_INPUT") => {
                 waiting.clear();
                 let prompt = prompt_of(text("content"));
-                if prompt.is_empty() {
+                // The pictures and files a prompt brought, as the step names them.
+                let media: Vec<(&str, &str)> = step
+                    .get("media")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| {
+                        let uri = item.get("uri").and_then(Value::as_str).filter(|uri| !uri.is_empty())?;
+                        Some((item.get("mime_type").and_then(Value::as_str).unwrap_or(""), uri))
+                    })
+                    .collect();
+                if prompt.is_empty() && media.is_empty() {
                     continue;
                 }
-                parsed.first_prompt.get_or_insert_with(|| model::shorten(&prompt, 500));
+                if parsed.first_prompt.is_none() {
+                    if !prompt.is_empty() {
+                        parsed.first_prompt = Some(model::shorten(&prompt, 500));
+                    } else {
+                        parsed.first_attachment = true;
+                    }
+                }
                 parsed.turn = Some(TurnState::Working);
+                let at = transcript.entries.len();
+                let mut blocks = Vec::new();
+                if !prompt.is_empty() {
+                    blocks.push(Block::Text { text: prompt });
+                }
+                let mut pictures = Vec::new();
+                for (mime_type, uri) in media {
+                    let block = blocks.len();
+                    if mime_type.starts_with("image/") {
+                        // The bytes come from a load: a scan reads no picture.
+                        blocks.push(Block::Image { media_type: mime_type.to_owned(), data: None });
+                        pictures.push(PendingMedia { entry: at, block, mime_type: mime_type.to_owned(), uri: uri.to_owned() });
+                    } else {
+                        blocks.push(Block::Notice { text: format!("📎 {}", media_name(uri)) });
+                    }
+                }
                 transcript.entries.push(Entry {
                     id: index.to_string(),
                     role: Role::User,
                     timestamp_ms: time,
-                    blocks: vec![Block::Text { text: prompt }],
+                    blocks,
                     model: None,
                     usage: None,
                     compact_summary: false,
                 });
+                parsed.media.extend(pictures);
             }
             ("MODEL", "PLANNER_RESPONSE") => {
                 waiting.clear();
@@ -250,6 +303,37 @@ pub fn parse(steps: &[Value]) -> Parsed {
         }
     }
     parsed
+}
+
+/// The name of an attached file as the window shows it.
+fn media_name(uri: &str) -> String {
+    uri.rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).unwrap_or(uri).to_owned()
+}
+
+/// A picture larger than this is not read: the window would hold it in memory for nothing.
+const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
+
+/// The bytes of a media item as base64. A `file://` URI becomes a path of this computer; a
+/// plain path stays as it is. None when the file is missing, too large or unreadable.
+fn picture_data(env: &dyn Environment, uri: &str) -> Option<String> {
+    let path = if uri.starts_with("file://") { folder_of_uri(uri, env.is_windows())? } else { uri.to_owned() };
+    if env.stat(&path).ok()?.size > MAX_MEDIA_BYTES {
+        return None;
+    }
+    let bytes = env.read(&path, ReadRange::All).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// Fills the pictures of a parsed conversation with their bytes, read from the environment.
+/// A picture that cannot be read stays in place without its data.
+pub fn fill_media(env: &dyn Environment, parsed: &mut Parsed) {
+    for media in std::mem::take(&mut parsed.media) {
+        let Some(block) = parsed.transcript.entries.get_mut(media.entry).and_then(|entry| entry.blocks.get_mut(media.block)) else {
+            continue;
+        };
+        let data = picture_data(env, &media.uri);
+        *block = Block::Image { media_type: media.mime_type, data };
+    }
 }
 
 /// A field of a protocol buffer: a number, or bytes (a string or a message inside).
@@ -361,11 +445,67 @@ fn database_of(transcript: &str) -> Option<std::path::PathBuf> {
     Some(data_dir.join("conversations").join(format!("{id}.db")))
 }
 
-/// The model calls of a conversation, oldest first; the `last` ones only when given. None
-/// on a host, or when the database cannot be read.
+/// [`database_of`] with string paths, for a host, where nothing may be checked on this
+/// computer: `<data dir>/conversations/<id>.db`.
+fn remote_database_of(transcript: &str) -> Option<String> {
+    let (logs, id) = conversation_of(transcript)?;
+    let mut data_dir = logs;
+    for _ in 0..4 {
+        data_dir = data_dir.rsplit_once(['/', '\\'])?.0;
+    }
+    Some(format!("{data_dir}/conversations/{id}.db"))
+}
+
+/// The shell that runs a Python script given as `$0`, or nothing when the host has none.
+const PYTHON_SCRIPT: &str = r#"command -v python3 >/dev/null 2>&1 || exit 0; exec python3 -c "$0" "$@""#;
+
+/// Python on a host reads the `gen_metadata` rows of a conversation's database read-only
+/// and prints each `data` blob as hex, one a line. Arguments: the database, the number of
+/// last rows to take (empty for all).
+const GENERATIONS_SCRIPT: &str = r#"
+import sqlite3, sys
+db, last = sys.argv[1], sys.argv[2]
+if last:
+    query = 'SELECT data FROM (SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT %d) ORDER BY idx' % int(last)
+else:
+    query = 'SELECT data FROM gen_metadata ORDER BY idx'
+try:
+    rows = sqlite3.connect('file:' + db + '?mode=ro', uri=True).execute(query)
+    for (data,) in rows:
+        if isinstance(data, bytes):
+            sys.stdout.write(data.hex() + '\n')
+except Exception:
+    pass
+"#;
+
+/// The bytes of a hex string, or None when it is not one.
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digits = text.as_bytes();
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(digits.len() / 2);
+    for pair in digits.chunks(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        bytes.push((high * 16 + low) as u8);
+    }
+    Some(bytes)
+}
+
+/// The calls of the hex rows a host printed: a broken line is passed over.
+fn generations_of_hex(text: &str) -> Vec<Generation> {
+    text.lines().filter_map(|line| from_hex(line.trim())).filter_map(|data| generation_of(&data)).collect()
+}
+
+/// The model calls of a conversation, oldest first; the `last` ones only when given. Empty
+/// when the database cannot be read.
 fn read_generations(env: &dyn Environment, transcript: &str, last: Option<u32>) -> Vec<Generation> {
     if !env.id().is_local() {
-        return Vec::new();
+        let Some(db) = remote_database_of(transcript) else { return Vec::new() };
+        let last = last.map(|n| n.to_string()).unwrap_or_default();
+        let Ok(out) = env.run("sh", &["-c", PYTHON_SCRIPT, GENERATIONS_SCRIPT, &db, &last], None) else { return Vec::new() };
+        return generations_of_hex(&out);
     }
     let Some(db) = database_of(transcript).filter(|db| db.is_file()) else { return Vec::new() };
     let Ok(connection) = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return Vec::new() };
@@ -449,11 +589,84 @@ pub struct Indexed {
     pub parent: Option<String>,
 }
 
-/// The conversations the indexes of this computer name, by id. The first non-empty title
-/// wins: an app sets it, the CLI's index may hold an empty one.
+/// A row of `conversation_summaries`: its columns as the SQL selects them.
+struct IndexRow {
+    id: String,
+    title: String,
+    uris: String,
+    modified: String,
+    parent: String,
+}
+
+/// Python on a host reads each index read-only and prints its rows as JSON: a list of
+/// lists in the order of [`IndexRow`]. Arguments: the databases.
+const INDEXES_SCRIPT: &str = r#"
+import json, os, sqlite3, sys
+def text(value):
+    return value if isinstance(value, str) else ('' if value is None else str(value))
+rows = []
+for path in sys.argv[1:]:
+    if not os.path.isfile(path):
+        continue
+    try:
+        for row in sqlite3.connect('file:' + path + '?mode=ro', uri=True).execute(
+                'SELECT conversation_id, title, workspace_uris, last_modified_time, parent_conversation_id FROM conversation_summaries'):
+            rows.append([text(value) for value in row])
+    except Exception:
+        pass
+print(json.dumps(rows))
+"#;
+
+/// [`IndexRow`]s of the JSON a host printed: a row that does not read is passed over.
+fn index_rows_of(text: &str) -> Vec<IndexRow> {
+    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(text.trim()) else { return Vec::new() };
+    rows.iter()
+        .filter_map(|row| {
+            let row = row.as_array()?;
+            Some(IndexRow {
+                id: row.first()?.as_str()?.to_owned(),
+                title: row.get(1).and_then(Value::as_str).unwrap_or("").to_owned(),
+                uris: row.get(2).and_then(Value::as_str).unwrap_or("").to_owned(),
+                modified: row.get(3).and_then(Value::as_str).unwrap_or("").to_owned(),
+                parent: row.get(4).and_then(Value::as_str).unwrap_or("").to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Puts rows of an index into the conversations found so far: the first non-empty title
+/// wins, since an app sets it and the CLI's index may hold an empty one.
+fn merge_index_rows(found: &mut HashMap<String, Indexed>, rows: impl IntoIterator<Item = IndexRow>, windows: bool) {
+    for IndexRow { id, title, uris, modified, parent } in rows {
+        let cwd = serde_json::from_str::<Vec<String>>(&uris)
+            .ok()
+            .and_then(|uris| uris.first().and_then(|uri| folder_of_uri(uri, windows)));
+        let entry = found.entry(id).or_default();
+        if entry.title.trim().is_empty() {
+            entry.title = title.trim().to_owned();
+        }
+        entry.cwd = entry.cwd.take().or(cwd);
+        let modified = parse_rfc3339_ms(&modified);
+        entry.updated_ms = match (entry.updated_ms, modified) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if entry.parent.is_none() && !parent.trim().is_empty() {
+            entry.parent = Some(parent);
+        }
+    }
+}
+
+/// The conversations the indexes name, by id. On a host `python3` reads them there, so no
+/// file is checked or copied here; without it, the list is left without titles.
 fn read_indexes(env: &dyn Environment, gemini: &str) -> HashMap<String, Indexed> {
     let mut found: HashMap<String, Indexed> = HashMap::new();
     if !env.id().is_local() {
+        let dbs: Vec<String> = DATA_DIRS.iter().map(|dir| env.join(&env.join(gemini, dir), "conversation_summaries.db")).collect();
+        let mut args: Vec<&str> = vec!["-c", PYTHON_SCRIPT, INDEXES_SCRIPT];
+        args.extend(dbs.iter().map(String::as_str));
+        let Ok(out) = env.run("sh", &args, None) else { return found };
+        merge_index_rows(&mut found, index_rows_of(&out), false);
         return found;
     }
     for dir in DATA_DIRS {
@@ -468,33 +681,16 @@ fn read_indexes(env: &dyn Environment, gemini: &str) -> HashMap<String, Indexed>
             continue;
         };
         let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            ))
+            Ok(IndexRow {
+                id: row.get::<_, String>(0)?,
+                title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                uris: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                modified: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                parent: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            })
         });
         let Ok(rows) = rows else { continue };
-        for (id, title, uris, modified, parent) in rows.flatten() {
-            let cwd = serde_json::from_str::<Vec<String>>(&uris)
-                .ok()
-                .and_then(|uris| uris.first().and_then(|uri| folder_of_uri(uri, env.is_windows())));
-            let entry = found.entry(id).or_default();
-            if entry.title.trim().is_empty() {
-                entry.title = title.trim().to_owned();
-            }
-            entry.cwd = entry.cwd.take().or(cwd);
-            let modified = parse_rfc3339_ms(&modified);
-            entry.updated_ms = match (entry.updated_ms, modified) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            if entry.parent.is_none() && !parent.trim().is_empty() {
-                entry.parent = Some(parent);
-            }
-        }
+        merge_index_rows(&mut found, rows.flatten(), env.is_windows());
     }
     found
 }
@@ -631,8 +827,9 @@ impl HistorySource for AntigravitySource {
             let parsed = parse(&steps);
             let title = indexed.map(|i| i.title.clone()).unwrap_or_default();
             // A long conversation may begin after the first steps the files keep: what is
-            // left of it still shows when the index names it.
-            if parsed.first_prompt.is_none() && title.trim().is_empty() {
+            // left of it still shows when the index names it, or when only pictures came
+            // before it.
+            if parsed.first_prompt.is_none() && !parsed.first_attachment && title.trim().is_empty() {
                 continue;
             }
             let updated = parsed.updated_ms.into_iter().chain(indexed.and_then(|i| i.updated_ms)).max();
@@ -640,7 +837,7 @@ impl HistorySource for AntigravitySource {
                 key: SessionKey { env: env.id(), harness: HarnessKind::Antigravity, id: id.clone() },
                 title,
                 first_prompt: parsed.first_prompt,
-                first_attachment: false,
+                first_attachment: parsed.first_attachment,
                 cwd: indexed.and_then(|i| i.cwd.clone()),
                 git_branch: None,
                 model: last_model(&read_generations(env, &meta.path, Some(3))),
@@ -657,6 +854,7 @@ impl HistorySource for AntigravitySource {
     fn load(&self, env: &dyn Environment, summary: &SessionSummary, _cache: &Path) -> io::Result<Transcript> {
         let (logs, _) = conversation_of(&summary.source.path).ok_or_else(|| io::Error::other("not a transcript path"))?;
         let mut parsed = parse(&read_steps(env, logs)?);
+        fill_media(env, &mut parsed);
         count_generations(&mut parsed, &read_generations(env, &summary.source.path, None));
         Ok(parsed.transcript)
     }
@@ -926,6 +1124,113 @@ mod tests {
         assert_eq!(folder_of_uri("file:///d:/work", true).as_deref(), Some("D:\\work"));
         assert_eq!(folder_of_uri("file:///home/me/app", false).as_deref(), Some("/home/me/app"));
         assert_eq!(folder_of_uri("/plain", false), None);
+    }
+
+    /// A host prints its indexes as JSON rows; they merge by id exactly as local SQL rows do,
+    /// so the first non-empty title and the first folder win.
+    #[test]
+    fn remote_index_rows_merge_by_id() {
+        let json = r#"[
+            ["11111111-2222-3333-4444-555555555555", "Alpha", "[\"file:///home/alice/work/alpha\"]", "2026-03-01 10:05:00+00:00", ""],
+            ["22222222-3333-4444-5555-666666666666", "", "[]", "", "11111111-2222-3333-4444-555555555555"]
+        ]"#;
+        let rows = index_rows_of(json);
+        assert_eq!(rows.len(), 2);
+        let mut merged = HashMap::new();
+        merge_index_rows(&mut merged, rows, false);
+        let alpha = &merged["11111111-2222-3333-4444-555555555555"];
+        assert_eq!(alpha.title, "Alpha");
+        assert_eq!(alpha.cwd.as_deref(), Some("/home/alice/work/alpha"));
+        assert_eq!(alpha.updated_ms, parse_rfc3339_ms("2026-03-01 10:05:00+00:00"));
+        assert_eq!(merged["22222222-3333-4444-5555-666666666666"].parent.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+
+        // The CLI's index may hold an empty title for a conversation already named.
+        merge_index_rows(&mut merged, index_rows_of(r#"[["11111111-2222-3333-4444-555555555555", "", "[]", "", ""]]"#), false);
+        assert_eq!(merged["11111111-2222-3333-4444-555555555555"].title, "Alpha");
+        assert_eq!(merged["11111111-2222-3333-4444-555555555555"].cwd.as_deref(), Some("/home/alice/work/alpha"));
+        assert!(index_rows_of("not json").is_empty());
+    }
+
+    /// The database of a conversation of a host is put together from the transcript's path
+    /// alone, and its rows come back as hex.
+    #[test]
+    fn a_remote_conversation_database_and_hex_rows() {
+        let transcript = "/home/alice/.gemini/antigravity/brain/c0c0c0c0-1111-2222-3333-444444444444/.system_generated/logs/transcript.jsonl";
+        assert_eq!(
+            remote_database_of(transcript).as_deref(),
+            Some("/home/alice/.gemini/antigravity/conversations/c0c0c0c0-1111-2222-3333-444444444444.db")
+        );
+        let row = generation_row("req-7", 4, 120, 30, 9_000);
+        let hex: String = row.iter().map(|byte| format!("{byte:02x}")).collect();
+        let generations = generations_of_hex(&format!("{hex}\nnot hex\n{hex}\n"));
+        assert_eq!(generations.len(), 2);
+        assert_eq!(generations[0].id, "req-7");
+        assert_eq!(generations[0].usage, Usage { input: 120, output: 30, cache_read: 9_000, ..Usage::default() });
+        assert_eq!(from_hex("0a0b"), Some(vec![10, 11]));
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex("zz"), None);
+    }
+
+    /// Pictures and files of a prompt are placeholders after a scan and real blocks after a
+    /// load, which reads them through the environment.
+    #[test]
+    fn prompt_pictures_and_files_come_back_with_a_load() {
+        let dir = TempDir::new("antigravity_media");
+        let image = dir.path().join("uploaded_media_0.png");
+        let bytes = b"\x89PNG\r\n\x1a\nsynthetic";
+        std::fs::write(&image, bytes).unwrap();
+        let uri = image.to_string_lossy().replace('\\', "/");
+        let steps = vec![serde_json::json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-03-01T10:00:00Z",
+            "content": "<USER_REQUEST>What is this?\n</USER_REQUEST>",
+            "media": [
+                {"mime_type": "image/png", "uri": uri},
+                {"mime_type": "application/pdf", "uri": "file:///home/alice/docs/report.pdf"}
+            ]
+        })];
+        let mut parsed = parse(&steps);
+        assert_eq!(parsed.first_prompt.as_deref(), Some("What is this?"));
+        assert!(!parsed.first_attachment);
+        let blocks = &parsed.transcript.entries[0].blocks;
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(&blocks[1], Block::Image { media_type, data } if media_type == "image/png" && data.is_none()), "a scan reads no bytes: {blocks:?}");
+        assert!(matches!(&blocks[2], Block::Notice { text } if text.contains("report.pdf")), "{blocks:?}");
+
+        fill_media(&LocalEnvironment::with_home(dir.path()), &mut parsed);
+        let blocks = &parsed.transcript.entries[0].blocks;
+        let Block::Image { media_type, data } = &blocks[1] else { panic!("{:?}", blocks) };
+        assert_eq!(media_type, "image/png");
+        assert_eq!(data.as_deref(), Some(base64::engine::general_purpose::STANDARD.encode(bytes).as_str()));
+        assert!(matches!(&blocks[2], Block::Notice { text } if text.contains("report.pdf")));
+    }
+
+    /// A prompt of a picture alone names nothing, so the summary keeps the picture for the
+    /// window to label; a step with neither text nor media still adds nothing.
+    #[test]
+    fn a_prompt_of_a_picture_alone_is_a_first_attachment() {
+        let dir = TempDir::new("antigravity_picture");
+        let image = dir.path().join("shot.png");
+        std::fs::write(&image, b"png-bytes").unwrap();
+        let uri = image.to_string_lossy().replace('\\', "/");
+        let steps = vec![serde_json::json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-03-01T10:00:00Z", "content": "",
+            "media": [{"mime_type": "image/png", "uri": uri}]
+        })];
+        let mut parsed = parse(&steps);
+        assert_eq!(parsed.first_prompt, None);
+        assert!(parsed.first_attachment);
+        assert_eq!(parsed.transcript.entries.len(), 1);
+        assert!(matches!(&parsed.transcript.entries[0].blocks[..], [Block::Image { data: None, .. }]));
+        fill_media(&LocalEnvironment::with_home(dir.path()), &mut parsed);
+        let Block::Image { media_type, data } = &parsed.transcript.entries[0].blocks[0] else { panic!() };
+        assert_eq!(media_type, "image/png");
+        assert_eq!(data.as_deref(), Some("cG5nLWJ5dGVz"));
+
+        let empty = parse(&[serde_json::json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": ""})]);
+        assert!(empty.transcript.entries.is_empty());
+        assert!(!empty.first_attachment);
     }
 
     #[test]
