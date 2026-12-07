@@ -1,6 +1,6 @@
 //! API prices and the prompt cache. Prices are USD per million tokens from the public price
-//! pages of 2026-11-20 (Anthropic, DeepSeek, OpenAI). A subscription pays differently; the
-//! window labels these numbers as API prices.
+//! pages of 2026-11-20 (Anthropic, DeepSeek, OpenAI, Google). A subscription pays differently;
+//! the window labels these numbers as API prices.
 //!
 //! Some prices depend on the call, not only the model: Haiku 5.5 costs more for prompts over
 //! 100K tokens, DeepSeek costs twice as much in its peak hours. [`bucket`] names the price a
@@ -121,6 +121,23 @@ fn family(model: &str) -> Option<(Price, CacheKind)> {
             base.cache_read * peak,
         );
         return Some((scaled, CacheKind::Automatic));
+    }
+    if m.contains("gemini") {
+        // Gemini, as Antigravity names it: the API's ids (`gemini-4-neon-high`) and the
+        // names the app shows (`Gemini 4 Neon (High)`). Its cache is implicit and short:
+        // a prefix stays warm for minutes, and a read costs a tenth of the input.
+        let price = if m.contains("lite") || m.contains("hydrogen") {
+            Price::new(0.10, 0.40, 0.10, 0.10, 0.01)
+        } else if m.contains("flash") || m.contains("argon") {
+            Price::new(0.30, 2.50, 0.30, 0.30, 0.03)
+        } else if m.contains("neon") {
+            Price::new(1.25, 10.0, 1.25, 1.25, 0.125)
+        } else if m.contains("carbon") || m.contains("pro") || m.contains("ultra") {
+            Price::new(2.0, 12.0, 2.0, 2.0, 0.20)
+        } else {
+            Price::new(1.25, 10.0, 1.25, 1.25, 0.125)
+        };
+        return Some((price, CacheKind::AutomaticShort));
     }
     let openai = |price| Some((price, CacheKind::AutomaticShort));
     let table: [(&str, Price); 9] = [
@@ -409,5 +426,44 @@ mod tests {
         assert!((warm - (0.02 + 0.10)).abs() < 1e-9, "{warm}");
         let cold = compact_cost("claude-sonnet-5-5", 200_000, false, true).unwrap();
         assert!(cold > warm);
+    }
+
+    /// Gemini's tiers, from the ids Antigravity runs and the names it shows, each priced
+    /// with an implicit short-lived cache on.
+    #[test]
+    fn gemini_models_are_priced_by_their_tier() {
+        assert_eq!(price_of("gemini-4-neon-medium").unwrap(), Price::new(1.25, 10.0, 1.25, 1.25, 0.125));
+        assert_eq!(price_of("gemini-4-carbon").unwrap(), Price::new(2.0, 12.0, 2.0, 2.0, 0.20));
+        assert_eq!(price_of("gemini-4-argon").unwrap(), Price::new(0.30, 2.50, 0.30, 0.30, 0.03));
+        assert_eq!(price_of("gemini-4-hydrogen").unwrap(), Price::new(0.10, 0.40, 0.10, 0.10, 0.01));
+        assert_eq!(price_of("gemini-2.5-pro").unwrap(), Price::new(2.0, 12.0, 2.0, 2.0, 0.20));
+        assert_eq!(price_of("gemini-2.5-flash").unwrap(), Price::new(0.30, 2.50, 0.30, 0.30, 0.03));
+        assert_eq!(price_of("gemini-2.5-flash-lite").unwrap(), Price::new(0.10, 0.40, 0.10, 0.10, 0.01));
+        // The label Antigravity keeps as the session's model prices as its API id does.
+        assert_eq!(price_of("Gemini 4 Neon (High)"), price_of("gemini-4-neon-high"));
+        // An unfamiliar Gemini model falls back to the Pro rate, not to no price.
+        assert_eq!(price_of("gemini-9-unknown").unwrap(), Price::new(1.25, 10.0, 1.25, 1.25, 0.125));
+    }
+
+    /// Gemini's cache is implicit and short, so the prompt-cache row has a state to show.
+    #[test]
+    fn gemini_models_have_an_implicit_short_cache() {
+        for model in ["gemini-4-neon-medium", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-2.5-pro", "gemini-2.5-flash"] {
+            assert_eq!(cache_kind(model), Some(CacheKind::AutomaticShort), "{model}");
+        }
+        assert_eq!(cache_kind("Gemini 4 Neon (High)"), Some(CacheKind::AutomaticShort));
+        let expected = Some(CacheState::Automatic { idle_ms: 90_000 });
+        assert_eq!(cache_state("gemini-4-neon-high", &Usage::default(), 0, 90_000), expected);
+    }
+
+    #[test]
+    fn a_gemini_turn_is_costed_with_its_cached_reads() {
+        // 200K read from the cache, 10K fresh input and 2K of output.
+        let usage = Usage { input: 10_000, output: 2_000, cache_read: 200_000, ..Default::default() };
+        let cost = price_of("gemini-4-neon-medium").unwrap().cost(&usage);
+        assert!((cost - (0.0125 + 0.025 + 0.02)).abs() < 1e-9, "{cost}");
+        let (total, complete) = session_cost(&[("gemini-4-neon-medium".to_owned(), usage)]);
+        assert!(complete);
+        assert!((total - cost).abs() < 1e-12, "{total}");
     }
 }

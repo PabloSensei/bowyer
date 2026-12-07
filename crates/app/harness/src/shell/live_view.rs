@@ -208,18 +208,22 @@ impl Shell {
 
     /// Keeps what was typed for the session being left and brings back what was typed for
     /// `to`: every session has its own composer. A draft left keeps its terminals too, by
-    /// its folder, and a draft of that folder gets them back.
+    /// its folder, and a draft of that folder gets them back. The session already open is
+    /// left as it is: a refresh of the same session keeps the text the user is typing.
     pub(super) fn switch_composer(&mut self, to: Option<&SessionSummary>, cx: &mut Context<Self>) {
         let leaving = self.open.as_ref().map(|open| (open.summary.key.clone(), parked(&open.summary)));
         let to = to.map(|summary| (summary.key.clone(), parked(summary)));
         if leaving.as_ref().map(|(_, slot)| slot) == to.as_ref().map(|(_, slot)| slot) {
             return;
         }
-        let text = std::mem::replace(&mut self.composer, TextField::from_text(""));
+        let text = std::mem::take(&mut self.composer.text);
         let attachments = std::mem::take(&mut self.attachments);
         if let Some((key, slot)) = leaving {
-            if !text.text.is_empty() || !attachments.is_empty() {
-                self.drafts.insert(slot.clone(), (text, attachments));
+            self.composer_drafts.keep(slot.clone(), &text);
+            if attachments.is_empty() {
+                self.draft_attachments.remove(&slot);
+            } else {
+                self.draft_attachments.insert(slot.clone(), attachments);
             }
             if key != slot {
                 self.rename_terminal_owner(&key, &slot, cx);
@@ -230,8 +234,12 @@ impl Shell {
         {
             self.rename_terminal_owner(slot, key, cx);
         }
-        if let Some((text, attachments)) = to.and_then(|(_, slot)| self.drafts.remove(&slot)) {
-            self.composer = text;
+        // Browsing the prompts began in the session left: the one coming back starts from
+        // its newest prompt, while the prompts sent before stay for the next Up.
+        self.prompt_history.reset();
+        let draft = to.as_ref().and_then(|(_, slot)| self.composer_drafts.take(slot)).unwrap_or_default();
+        self.composer = TextField::from_text(draft);
+        if let Some(attachments) = to.as_ref().and_then(|(_, slot)| self.draft_attachments.remove(slot)) {
             self.attachments = attachments;
         }
         self.completion = None;
@@ -632,9 +640,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// Compacts the open session. A Claude session runs `/compact` as a turn here, so the
-    /// summary shows in the conversation; other harnesses get a terminal with their own
-    /// command. The typed draft and the attachments stay. A draft of the harness has no
+    /// Compacts the open session. Claude Code and Antigravity run `/compact` as a turn here,
+    /// so the summary shows in the conversation; other harnesses get a terminal with their
+    /// own command. The typed draft and the attachments stay. A draft of the harness has no
     /// history yet, so there is nothing to compact.
     pub(super) fn compact(&mut self, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
@@ -644,7 +652,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        if summary.key.harness != HarnessKind::Claude {
+        if !matches!(summary.key.harness, HarnessKind::Claude | HarnessKind::Antigravity) {
             if let Some(env) = self.env_for(&summary.key.env) {
                 let result = crate::launch::compact_in_terminal(&*env, &summary);
                 self.report(result, cx);
@@ -702,19 +710,34 @@ impl Shell {
         })
     }
 
+    /// Remembers a prompt sent from the composer for Up and Down, and drops the draft of the
+    /// open session it went out of: nothing of it waits for the user's return.
+    fn note_prompt(&mut self, prompt: &str) {
+        if prompt.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        self.prompt_history.record(prompt);
+        if let Some(slot) = self.open.as_ref().map(|open| parked(&open.summary)) {
+            self.composer_drafts.forget(&slot);
+        }
+    }
+
     pub(super) fn send(&mut self, cx: &mut Context<Self>) {
         let prompt = self.composer.text.trim().to_owned();
         if self.can_say() {
+            self.note_prompt(&prompt);
             self.say(prompt, cx);
             return;
         }
         if self.live_running() {
+            self.note_prompt(&prompt);
             self.queue_prompt(prompt, cx);
             return;
         }
         if (prompt.is_empty() && self.attachments.is_empty()) || self.uploading {
             return;
         }
+        self.note_prompt(&prompt);
         let Some(open) = &self.open else { return };
         let summary = open.summary.clone();
         if !can_continue(&summary) {
@@ -761,6 +784,7 @@ impl Shell {
         self.branch = Some((open.summary.key.clone(), at, ix));
         if self.composer.text.trim().is_empty() {
             self.composer = TextField::from_text(&text);
+            self.prompt_history.edited();
         }
         self.composer_focus.focus(window, cx);
         cx.notify();
@@ -899,11 +923,13 @@ impl Shell {
             }
             self.attachments.splice(0..0, attached);
         } else if text.is_some() || !attached.is_empty() {
-            let draft = self.drafts.entry(slot.clone()).or_insert_with(|| (TextField::from_text(""), Vec::new()));
             if let Some(sent) = text {
-                draft.0 = TextField::from_text(&with_restored_prompt(sent, &draft.0.text));
+                let typed = self.composer_drafts.take(slot).unwrap_or_default();
+                self.composer_drafts.keep(slot.clone(), &with_restored_prompt(sent, &typed));
             }
-            draft.1.splice(0..0, attached);
+            if !attached.is_empty() {
+                self.draft_attachments.entry(slot.clone()).or_default().splice(0..0, attached);
+            }
         }
     }
 
@@ -1135,6 +1161,7 @@ impl Shell {
         let text = if self.composer.text.trim().is_empty() { prompt } else { format!("{prompt}\n\n{}", self.composer.text) };
         self.composer = TextField::from_text(&text);
         self.attachments.splice(0..0, attached);
+        self.prompt_history.edited();
         cx.notify();
     }
 
@@ -1236,9 +1263,13 @@ impl Shell {
         // Unknown when the turn began in a session the user had left.
         let mut base_items = usize::MAX;
         if here {
-            if from_composer && composer_holds(&self.composer.text, &sent) {
-                self.composer = TextField::from_text("");
-                self.completion = None;
+            if from_composer {
+                if composer_holds(&self.composer.text, &sent) {
+                    self.composer = TextField::from_text("");
+                    self.completion = None;
+                }
+                // The prompt went out: the session has no draft waiting.
+                self.composer_drafts.forget(&slot);
             }
             if let Some(open) = &mut self.open {
                 open.run = Some(id);
@@ -1246,8 +1277,8 @@ impl Shell {
                 // A sent message shows its answer: the view goes to the end and follows it.
                 open.list.scroll_to_end();
             }
-        } else if from_composer && self.drafts.get(&slot).is_some_and(|(draft, _)| composer_holds(&draft.text, &sent)) {
-            self.drafts.remove(&slot);
+        } else if from_composer && self.composer_drafts.get(&slot).is_some_and(|draft| composer_holds(draft, &sent)) {
+            self.composer_drafts.forget(&slot);
         }
         if !key.id.is_empty() {
             self.keep_choice(&key, choice.0.as_deref(), choice.1.as_deref());
@@ -1736,11 +1767,12 @@ impl Shell {
                         self.attachments.splice(0..0, attached);
                     } else {
                         let slot = draft_slot(&key, Some(&self.runs[ix].spec.cwd));
-                        let draft = self.drafts.entry(slot).or_insert_with(|| (TextField::from_text(""), Vec::new()));
-                        let typed = draft.0.text.trim();
-                        let text = if typed.is_empty() { text } else { format!("{text}\n\n{typed}") };
-                        draft.0 = TextField::from_text(&text);
-                        draft.1.splice(0..0, attached);
+                        let typed = self.composer_drafts.take(&slot).unwrap_or_default();
+                        let text = if typed.trim().is_empty() { text } else { format!("{text}\n\n{typed}") };
+                        self.composer_drafts.keep(slot.clone(), &text);
+                        if !attached.is_empty() {
+                            self.draft_attachments.entry(slot).or_default().splice(0..0, attached);
+                        }
                     }
                 }
                 let live = &mut self.runs[ix];
@@ -1779,6 +1811,9 @@ impl Shell {
                     // One the user stopped needs no call: they are the ones who stopped it.
                     if !stopped {
                         let key = (!key.id.is_empty()).then_some(key);
+                        if let Some(key) = &key {
+                            super::mark_unread(&mut self.unread, key, self.open.as_ref().map(|open| &open.summary.key));
+                        }
                         self.call_attention(key, if ok { super::Call::Done } else { super::Call::Failed });
                     }
                 }
@@ -1850,6 +1885,25 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        // Up and Down walk the prompts sent before while the composer is empty or already
+        // shows one of them. A composer holding the user's own text keeps them for moving
+        // the caret by its lines below.
+        if self.completion.is_none() && !primary && !stroke.modifiers.alt && !composing {
+            let next = match stroke.key.as_str() {
+                "up" if self.prompt_history.browsing() => self.prompt_history.up(&self.composer.text),
+                "up" if self.composer.text.is_empty() => self.prompt_history.up(""),
+                "down" if self.prompt_history.browsing() => self.prompt_history.down(),
+                _ => None,
+            };
+            if let Some(text) = next {
+                self.composer = TextField::from_text(text);
+                self.composer_scroll.scroll_to_bottom();
+                self.completion = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         // Up and Down go by the lines the text is drawn in: a long line wraps into several,
         // and the caret goes to the one below, not to the next line break.
         let step = match stroke.key.as_str() {
@@ -1878,6 +1932,8 @@ impl Shell {
 
     /// Catches up with a change of the composer, whichever way it came in.
     fn composer_typed(&mut self, cx: &mut Context<Self>) {
+        // What the user types, pastes or deletes is theirs, not an older prompt.
+        self.prompt_history.edited();
         // Typing at the end of a text taller than the field keeps the end in view.
         if self.composer.caret() == self.composer.text.len() {
             self.composer_scroll.scroll_to_bottom();
@@ -2220,37 +2276,32 @@ impl Shell {
                         }),
                 )
                 .children(tasks.iter().rev().take(20).enumerate().map(|(ix, task)| {
-                    let color = match task.status {
-                        TaskStatus::Running => theme.accent,
-                        TaskStatus::Done => theme.success,
-                        TaskStatus::Failed => theme.error,
-                    };
                     // A running command or agent stops alone; the turn goes on.
                     let stoppable = stops && task.status == TaskStatus::Running;
                     let stopping = live.stopping.contains(&task.id);
                     let (call, command) = (task.id.clone(), task.command.clone());
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .h(px(22.))
-                        .text_size(px(12.))
-                        .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
-                        .child(div().flex_1().min_w_0().truncate().font_family(super::MONO).text_size(px(11.5)).child(task.title.clone()))
-                        .when(stoppable, |this| {
-                            this.child(
-                                div()
-                                    .id(("stop-command", ix))
-                                    .flex_none()
-                                    .px(px(6.))
-                                    .rounded(px(5.))
-                                    .text_size(px(11.))
-                                    .text_color(if stopping { theme.text_secondary } else { theme.error })
-                                    .when(!stopping, |this| this.hover(|s| s.bg(theme.error.opacity(0.12))))
-                                    .child(if stopping { t("live.stopping_command") } else { t("live.stop_command") })
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_command(call.clone(), command.clone(), cx))),
-                            )
-                        })
+                    let stop = stoppable.then(|| {
+                        div()
+                            .id(("stop-command", ix))
+                            .flex_none()
+                            .px(px(6.))
+                            .rounded(px(5.))
+                            .text_size(px(11.))
+                            .text_color(if stopping { theme.text_secondary } else { theme.error })
+                            .when(!stopping, |this| this.hover(|s| s.bg(theme.error.opacity(0.12))))
+                            .child(if stopping { t("live.stopping_command") } else { t("live.stop_command") })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                // Stopping must not open or close the command's detail too.
+                                cx.stop_propagation();
+                                this.stop_command(call.clone(), command.clone(), cx);
+                            }))
+                            .into_any_element()
+                    });
+                    if task.kind == model::ToolKind::Shell {
+                        self.command_row(task, true, stop, &theme, cx)
+                    } else {
+                        super::task_row(task, false, &theme).children(stop).into_any_element()
+                    }
                 }))
                 .when_some(live.error.clone(), |this, error| {
                     this.child(div().text_size(px(11.5)).text_color(theme.error).child(model::shorten(&error, 400)))

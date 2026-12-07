@@ -1489,9 +1489,9 @@ mod tests {
 
     fn futures_executor_next(events: &mut UnboundedReceiver<LiveEvent>) -> Option<LiveEvent> {
         loop {
-            match events.try_next() {
-                Ok(Some(event)) => return Some(event),
-                Ok(None) => return None,
+            match events.try_recv() {
+                Ok(event) => return Some(event),
+                Err(error) if error.is_closed() => return None,
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
             }
         }
@@ -1512,7 +1512,7 @@ mod tests {
         let error = read_codex(lines.into_iter(), &[Block::Text { text: "Hi".into() }], &sender);
         assert_eq!(error, None, "a turn that answered after reconnecting did not fail");
         let mut retries = Vec::new();
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             if let LiveEvent::Retrying(retry) = event {
                 retries.push(retry);
             }
@@ -1547,7 +1547,7 @@ mod tests {
         let (sender, mut events) = unbounded();
         read_claude(lines.into_iter(), &[Block::Text { text: "Hi".into() }], &sender, &claude_ask::Input::closed(), &claude_ask::Tasks::default());
         let mut retries = Vec::new();
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             if let LiveEvent::Retrying(retry) = event {
                 retries.push(retry);
             }
@@ -1574,7 +1574,7 @@ mod tests {
         let error = read_claude(lines.into_iter(), &[Block::Text { text: "Rivers?".into() }], &sender, &claude_ask::Input::closed(), &claude_ask::Tasks::default());
         assert_eq!(error, None);
         let mut updates = Vec::new();
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             if let LiveEvent::Update(turn) = event {
                 updates.push(turn);
             }
@@ -1605,7 +1605,7 @@ mod tests {
         let (sender, mut events) = unbounded();
         read_claude(lines.into_iter(), &[Block::Text { text: "How much is the kettle?".into() }], &sender, &claude_ask::Input::closed(), &claude_ask::Tasks::default());
         let mut last = None;
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             if let LiveEvent::Update(turn) = event {
                 last = Some(turn);
             }
@@ -1660,7 +1660,7 @@ mod tests {
         let error = read_claude(lines.into_iter(), &[Block::Text { text: "Build it".into() }], &sender, &claude_ask::Input::closed(), &claude_ask::Tasks::default());
         assert_eq!(error, None);
         let mut seen = Vec::new();
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             match event {
                 LiveEvent::Resting(now) => seen.push(format!("resting {now}")),
                 LiveEvent::Background(tasks) => seen.push(format!("background {:?}", tasks.iter().map(|task| (task.id.as_str(), task.description.as_str())).collect::<Vec<_>>())),
@@ -1776,7 +1776,7 @@ mod tests {
         let (sender, mut events) = unbounded();
         read_claude(lines.into_iter(), &[Block::Text { text: "ping".into() }], &sender, &claude_ask::Input::closed(), &claude_ask::Tasks::default());
         let mut calls = Vec::new();
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             if let LiveEvent::Call(usage) = event {
                 calls.push(usage);
             }
@@ -1813,7 +1813,7 @@ mod tests {
         let (sender, mut events) = unbounded();
         read_claude(lines.into_iter(), &[Block::Text { text: "/compact".into() }], &sender, &claude_ask::Input::closed(), &claude_ask::Tasks::default());
         let mut heard = 0;
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             heard += matches!(event, LiveEvent::Heard) as usize;
         }
         assert_eq!(heard, 1, "the later prompt only");
@@ -1895,7 +1895,7 @@ mod tests {
         let mut session = None;
         let mut last = None;
         let mut running = false;
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             match event {
                 LiveEvent::Session(id) => session = Some(id),
                 LiveEvent::Update(turn) => {

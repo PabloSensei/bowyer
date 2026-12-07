@@ -181,8 +181,12 @@ pub fn window_of(model: &str) -> Option<u64> {
     if model.starts_with("gpt-5") || model.contains("codex") {
         return Some(272_000);
     }
-    // DeepSeek, and Gemini (in Antigravity under its own names such as "Gemini 3.1 Pro (High)").
-    if model.contains("deepseek") || model.contains("gemini") {
+    // DeepSeek has a window of a million tokens; Gemini's is exactly a million, and
+    // Antigravity names it by its own label such as "Gemini 3.1 Pro (High)".
+    if model.contains("gemini") {
+        return Some(1_000_000);
+    }
+    if model.contains("deepseek") {
         return Some(1_048_576);
     }
     None
@@ -252,6 +256,15 @@ mod tests {
         assert_eq!(window_of("claude-haiku-4-5"), Some(200_000));
         assert_eq!(window_of("claude-3-5-sonnet-20241022"), Some(200_000));
         assert_eq!(window_of("claude-sonnet-4-5[1m]"), Some(1_000_000));
+    }
+
+    /// Gemini's window is a million tokens, under its API id and the label Antigravity shows.
+    #[test]
+    fn gemini_has_a_window_of_a_million() {
+        assert_eq!(window_of("gemini-4-neon-high"), Some(1_000_000));
+        assert_eq!(window_of("Gemini 4 Neon (High)"), Some(1_000_000));
+        assert_eq!(window_of("gemini-2.5-flash"), Some(1_000_000));
+        assert_eq!(window_of("deepseek-v4.1-flash"), Some(1_048_576));
     }
 
     #[test]

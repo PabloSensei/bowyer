@@ -118,7 +118,30 @@ pub(super) fn with_selection(
     background: Hsla,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let Some(selection) = selection.filter(|s| s.start < s.end && s.end <= text.len()) else { return highlights };
-    let mut cuts: Vec<usize> = highlights.iter().flat_map(|(r, _)| [r.start, r.end]).chain([selection.start, selection.end]).collect();
+    let overlay = [(selection, HighlightStyle { background_color: Some(background), ..Default::default() })];
+    with_overlays(text, highlights, overlay)
+}
+
+/// Text with the styles of `added` laid over its own: the styles are cut at every start
+/// and end, since the text drawing takes no overlap, and an added style wins where the
+/// two meet. `added` may hold several ranges; they must not overlap each other.
+pub(super) fn with_overlays(
+    text: &str,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    added: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let added: Vec<(Range<usize>, HighlightStyle)> = added
+        .into_iter()
+        .filter(|(range, _)| range.start < range.end && range.end <= text.len())
+        .collect();
+    if added.is_empty() {
+        return highlights;
+    }
+    let mut cuts: Vec<usize> = highlights
+        .iter()
+        .flat_map(|(r, _)| [r.start, r.end])
+        .chain(added.iter().flat_map(|(r, _)| [r.start, r.end]))
+        .collect();
     cuts.retain(|&at| at <= text.len() && text.is_char_boundary(at));
     cuts.sort_unstable();
     cuts.dedup();
@@ -126,11 +149,11 @@ pub(super) fn with_selection(
         .filter_map(|pair| {
             let piece = pair[0]..pair[1];
             let own = highlights.iter().find(|(r, _)| r.start <= piece.start && piece.end <= r.end).map(|(_, style)| *style);
-            let selected = selection.start <= piece.start && piece.end <= selection.end;
-            match (own, selected) {
-                (None, false) => None,
-                (style, true) => Some((piece, HighlightStyle { background_color: Some(background), ..style.unwrap_or_default() })),
-                (Some(style), false) => Some((piece, style)),
+            let over = added.iter().find(|(r, _)| r.start <= piece.start && piece.end <= r.end).map(|(_, style)| *style);
+            match (own, over) {
+                (None, None) => None,
+                (own, Some(over)) => Some((piece, own.unwrap_or_default().highlight(over))),
+                (Some(own), None) => Some((piece, own)),
             }
         })
         .collect()
@@ -546,7 +569,7 @@ impl Shell {
 }
 
 /// A path cut to its last `most` characters, so the file's name stays in sight.
-fn path_tail(path: &str, most: usize) -> String {
+pub(super) fn path_tail(path: &str, most: usize) -> String {
     let count = path.chars().count();
     if count <= most {
         return path.to_owned();

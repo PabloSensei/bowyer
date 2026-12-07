@@ -543,6 +543,32 @@ mod tests {
         assert_eq!(answer["result"]["outcome"]["optionId"], "once");
     }
 
+    /// Antigravity's `run_command` arrives with its command line and summary in the input:
+    /// the running task is named by the summary, with the whole command kept for its row.
+    #[test]
+    fn antigravity_run_command_keeps_its_command_line() {
+        let mut builder = TurnBuilder::new(&[Block::Text { text: "Run the tests".into() }]);
+        assert!(builder.take(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c1",
+            "name": "run_command",
+            "title": "run_command",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": {
+                "CommandLine": "cargo test --all",
+                "Cwd": "/w/app",
+                "toolAction": "Running",
+                "toolSummary": "the tests"
+            }
+        })));
+        let tasks = builder.turn.tasks(true);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, model::TaskStatus::Running);
+        assert_eq!(tasks[0].title, "the tests");
+        assert_eq!(tasks[0].command.as_deref(), Some("cargo test --all"));
+    }
+
     /// A question with no options cannot be answered from the window: it is cancelled at
     /// once, so the agent goes on instead of waiting for a choice that cannot come.
     #[test]

@@ -368,9 +368,14 @@ pub struct TaskRun {
     pub title: String,
     pub status: TaskStatus,
     pub started_ms: i64,
-    /// The command line of a shell call, to find its processes; `None` for an agent.
+    /// The whole command line of a shell call, to find its processes and to show on a
+    /// click; `None` for an agent.
     #[serde(default)]
     pub command: Option<String>,
+    /// The start of what the command wrote, for the right pane's detail: a few thousand
+    /// bytes, so the logs of a long build are not kept for every command of a session.
+    #[serde(default)]
+    pub output: Option<String>,
 }
 
 /// A whole session, ready to draw.
@@ -799,13 +804,15 @@ impl Transcript {
                     None if live => TaskStatus::Running,
                     None => TaskStatus::Failed,
                 };
+                let command = (*kind == ToolKind::Shell).then(|| command_of(input)).flatten();
                 tasks.push(TaskRun {
                     id: id.clone(),
                     kind: *kind,
                     title,
                     status,
                     started_ms: entry.timestamp_ms,
-                    command: (*kind == ToolKind::Shell).then(|| str_field(input, &["command", "cmd", "script"]).map(str::to_owned)).flatten(),
+                    command,
+                    output: result.as_ref().map(|result| kept_output(&result.text)),
                 });
             }
         }
@@ -1046,15 +1053,43 @@ fn patch_effects(patch: &str) -> Vec<EditEffect<'_>> {
 }
 
 fn task_title(name: &str, input: &Value) -> String {
-    let text = str_field(input, &["description", "command", "cmd", "prompt", "script"])
+    let text = ["description", "toolSummary", "Description", "TaskSummary", "command", "CommandLine", "cmd", "prompt", "script"]
+        .iter()
+        .find_map(|field| input.get(*field).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()))
         .map(str::to_owned)
         .or_else(|| {
-            input.get("command").and_then(Value::as_array).map(|parts| {
+            input.get("command").or_else(|| input.get("CommandLine")).and_then(Value::as_array).map(|parts| {
                 parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")
             })
         })
+        .filter(|text| !text.trim().is_empty())
         .unwrap_or_else(|| name.to_owned());
     shorten(text.lines().next().unwrap_or(""), 120)
+}
+
+/// The whole command line of a shell call, as the harnesses name it. Antigravity names it
+/// `CommandLine`; Claude Code has `command` and Codex a `script`.
+fn command_of(input: &Value) -> Option<String> {
+    if let Some(text) = str_field(input, &["command", "CommandLine", "cmd", "script"]).map(str::trim).filter(|text| !text.is_empty()) {
+        return Some(text.to_owned());
+    }
+    let parts = input.get("command").or_else(|| input.get("CommandLine"))?.as_array()?;
+    Some(parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+}
+
+/// How much of a command's output a task keeps, for the detail under its row in the right
+/// pane: enough for the preview, not the whole log of a long build.
+const TASK_OUTPUT_KEPT: usize = 4096;
+
+fn kept_output(text: &str) -> String {
+    if text.len() <= TASK_OUTPUT_KEPT {
+        return text.to_owned();
+    }
+    let mut end = TASK_OUTPUT_KEPT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…", &text[..end])
 }
 
 #[cfg(test)]
@@ -1264,6 +1299,72 @@ mod tests {
         assert_eq!(transcript.tasks(true)[0].status, TaskStatus::Running);
         assert_eq!(transcript.tasks(false)[0].status, TaskStatus::Failed);
         assert_eq!(transcript.tasks(true)[0].title, "cargo test");
+    }
+
+    /// Antigravity's `run_command` names its command `CommandLine` and its summary
+    /// `toolSummary`: the tasks of the right pane keep both, so a row does not show the
+    /// bare tool name.
+    #[test]
+    fn antigravity_run_command_keeps_its_command_line_and_summary() {
+        let input = json!({
+            "CommandLine": "cargo test --all",
+            "Cwd": "/work/app",
+            "toolAction": "Running",
+            "toolSummary": "the tests"
+        });
+        let transcript = Transcript {
+            entries: vec![entry(vec![Block::ToolCall {
+                id: "c1".into(),
+                name: "run_command".into(),
+                kind: ToolKind::classify("run_command"),
+                input,
+                result: Some(ToolResult { text: "ok\n".into(), is_error: false }),
+            }])],
+            ..Default::default()
+        };
+        let task = &transcript.tasks(false)[0];
+        assert_eq!(task.status, TaskStatus::Done);
+        assert_eq!(task.title, "the tests");
+        assert_eq!(task.command.as_deref(), Some("cargo test --all"));
+        assert_eq!(task.output.as_deref(), Some("ok\n"));
+    }
+
+    /// A command without a summary is named by the first line of its command line, while
+    /// the whole line stays on the task for the detail of its row.
+    #[test]
+    fn a_command_without_a_summary_is_named_by_its_first_line() {
+        let transcript = Transcript {
+            entries: vec![entry(vec![Block::ToolCall {
+                id: "c1".into(),
+                name: "run_command".into(),
+                kind: ToolKind::classify("run_command"),
+                input: json!({"CommandLine": "cargo test\ncargo check"}),
+                result: None,
+            }])],
+            ..Default::default()
+        };
+        let task = &transcript.tasks(true)[0];
+        assert_eq!(task.title, "cargo test");
+        assert_eq!(task.command.as_deref(), Some("cargo test\ncargo check"));
+    }
+
+    /// A long output is cut where it is kept, so the right pane never holds a whole build log.
+    #[test]
+    fn a_task_keeps_only_the_start_of_a_long_output() {
+        let long = "x".repeat(TASK_OUTPUT_KEPT + 10);
+        let transcript = Transcript {
+            entries: vec![entry(vec![Block::ToolCall {
+                id: "c1".into(),
+                name: "Bash".into(),
+                kind: ToolKind::classify("Bash"),
+                input: json!({"command": "cargo test"}),
+                result: Some(ToolResult { text: long, is_error: false }),
+            }])],
+            ..Default::default()
+        };
+        let output = transcript.tasks(false)[0].output.clone().unwrap();
+        assert_eq!(output.len(), TASK_OUTPUT_KEPT + "\n…".len());
+        assert!(output.ends_with("\n…"));
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub use widgets::*;
 thread_local! {
     static REVEALED: std::cell::RefCell<Vec<std::path::PathBuf>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static OPENED_FOLDERS: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Shows a file in the file manager through the platform. The test platform has no file
@@ -90,6 +92,34 @@ pub fn reveal_path(cx: &App, path: &std::path::Path) {
     cx.reveal_path(&path);
 }
 
+/// Opens a folder in the system's file manager: Explorer on Windows, the Finder on macOS,
+/// and whatever `xdg-open` starts on Linux. The test platform has no file manager, so a
+/// test build records the call and starts nothing.
+pub fn open_folder(path: &std::path::Path) {
+    let path = native_path(path);
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        OPENED_FOLDERS.with(|paths| paths.borrow_mut().push(path));
+    }
+    #[cfg(all(windows, not(any(test, feature = "test-support"))))]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(&path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+    {
+        let _ = std::process::Command::new("open").arg(&path).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos"), not(any(test, feature = "test-support"))))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+    }
+}
+
 /// The path with the platform's own separators: on Windows `/` becomes `\`, which the shell
 /// needs; elsewhere the path is left as it is.
 pub fn native_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -118,9 +148,21 @@ pub fn clear_revealed_paths() {
     REVEALED.with(|paths| paths.borrow_mut().clear());
 }
 
+/// The folders a test build was asked to open, oldest first.
+#[cfg(any(test, feature = "test-support"))]
+pub fn opened_folders() -> Vec<std::path::PathBuf> {
+    OPENED_FOLDERS.with(|paths| paths.borrow().clone())
+}
+
+/// Forgets the folders a test build was asked to open.
+#[cfg(any(test, feature = "test-support"))]
+pub fn clear_opened_folders() {
+    OPENED_FOLDERS.with(|paths| paths.borrow_mut().clear());
+}
+
 #[cfg(test)]
 mod reveal_tests {
-    use super::{explorer_select_arg, native_path};
+    use super::{clear_opened_folders, explorer_select_arg, native_path, open_folder, opened_folders};
     use std::path::Path;
 
     #[test]
@@ -140,5 +182,13 @@ mod reveal_tests {
             explorer_select_arg(Path::new(r"C:\My Files\target\release\app.exe")),
             r#"/select,"C:\My Files\target\release\app.exe""#
         );
+    }
+
+    #[test]
+    fn an_opened_folder_keeps_the_platform_separators() {
+        clear_opened_folders();
+        open_folder(Path::new("C:/work/project"));
+        let expected = if cfg!(windows) { Path::new(r"C:\work\project") } else { Path::new("C:/work/project") };
+        assert_eq!(opened_folders(), vec![expected.to_path_buf()]);
     }
 }

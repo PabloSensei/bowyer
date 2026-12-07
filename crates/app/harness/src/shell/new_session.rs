@@ -60,6 +60,8 @@ pub(super) struct NewSession {
     place: Option<Place>,
     /// The folder of `Folder` and `New`.
     path: TextField,
+    /// Narrows the projects shown to those whose name or root has what it says.
+    filter: TextField,
     error: Option<String>,
     /// The start being checked, by its number: its answer opens a draft only while this
     /// dialog still waits for that very start (not after Cancel, nor in a dialog opened again).
@@ -148,6 +150,49 @@ fn collect_projects(summaries: &[model::SessionSummary], env: &EnvId) -> Vec<(St
         .collect()
 }
 
+/// Whether a project matches what the filter says: every whitespace-separated term is in
+/// its name or its root, case aside.
+fn project_matches(name: &str, root: &str, query: &str) -> bool {
+    let haystack = format!("{name} {root}").to_lowercase();
+    query.split_whitespace().all(|term| haystack.contains(&term.to_lowercase()))
+}
+
+/// The projects that match the filter, in their order.
+fn filter_projects(projects: &[(String, String)], query: &str) -> Vec<(String, String)> {
+    projects.iter().filter(|(name, root)| project_matches(name, root, query)).cloned().collect()
+}
+
+/// Where the chosen project is among the projects shown, by its folder.
+fn project_index(projects: &[(String, String)], place: &Option<Place>) -> Option<usize> {
+    let Some(Place::Project(selected)) = place else { return None };
+    let key = library::folder_key(selected);
+    projects.iter().position(|(_, root)| library::folder_key(root) == key)
+}
+
+/// The selection an arrow key of `step` (-1 up, 1 down) makes among the projects shown: the
+/// neighbor of the chosen one, or the first (down) and the last (up) when none is chosen or
+/// the chosen one is not shown.
+fn step_project(projects: &[(String, String)], place: &Option<Place>, step: isize) -> Option<Place> {
+    if projects.is_empty() {
+        return None;
+    }
+    let index = match project_index(projects, place) {
+        Some(index) => (index as isize + step).clamp(0, projects.len() as isize - 1) as usize,
+        None if step < 0 => projects.len() - 1,
+        None => 0,
+    };
+    Some(Place::Project(projects[index].1.clone()))
+}
+
+/// The selection after the filter changed: the chosen project when it still shows, the
+/// first one that does when it does not or nothing was chosen, and nothing when none does.
+fn select_shown(projects: &[(String, String)], place: &Option<Place>) -> Option<Place> {
+    if project_index(projects, place).is_some() {
+        return place.clone();
+    }
+    projects.first().map(|(_, root)| Place::Project(root.clone()))
+}
+
 impl Shell {
     /// Opens the dialog, in the environment and harness of the open session when there is
     /// one.
@@ -162,7 +207,7 @@ impl Shell {
             .map(|cwd| Place::Project(canonical_root(cwd)));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        self.new_session = Some(NewSession { env: env.clone(), harness, place, path: TextField::from_text(""), error: None, busy: None, focus, own_branch: false });
+        self.new_session = Some(NewSession { env: env.clone(), harness, place, path: TextField::from_text(""), filter: TextField::from_text(""), error: None, busy: None, focus, own_branch: false });
         self.look_for_harnesses(env, cx);
         cx.notify();
     }
@@ -178,6 +223,7 @@ impl Shell {
             if dialog.env != env {
                 dialog.place = None;
                 dialog.path = TextField::from_text("");
+                dialog.filter = TextField::from_text("");
             }
             dialog.env = env.clone();
             dialog.error = None;
@@ -325,7 +371,11 @@ impl Shell {
     }
 
     fn new_session_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &mut self.new_session else { return };
+        let Some(dialog) = self.new_session.as_ref() else { return };
+        let env = dialog.env.clone();
+        let filter = dialog.filter.text.clone();
+        let place = dialog.place.clone();
+        let editing_path = matches!(place, Some(Place::Folder | Place::New));
         match event.keystroke.key.as_str() {
             "escape" => {
                 self.new_session = None;
@@ -336,11 +386,42 @@ impl Shell {
                 cx.stop_propagation();
                 self.start_new_session(window, cx);
             }
-            _ => {
-                if matches!(dialog.place, Some(Place::Folder | Place::New)) && dialog.path.key_with_clipboard(event, false, cx) {
+            "up" | "down" if !editing_path => {
+                let step = if event.keystroke.key == "up" { -1 } else { 1 };
+                let projects = filter_projects(&self.projects_of(&env), &filter);
+                if let Some(dialog) = &mut self.new_session
+                    && let Some(place) = step_project(&projects, &place, step)
+                {
+                    dialog.place = Some(place);
                     dialog.error = None;
-                    cx.stop_propagation();
-                    cx.notify();
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            _ => {
+                if editing_path {
+                    let Some(dialog) = &mut self.new_session else { return };
+                    if dialog.path.key_with_clipboard(event, false, cx) {
+                        dialog.error = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                } else {
+                    let Some(dialog) = &mut self.new_session else { return };
+                    let before = dialog.filter.text.clone();
+                    if dialog.filter.key_with_clipboard(event, false, cx) {
+                        let filter = dialog.filter.text.clone();
+                        if dialog.filter.text != before {
+                            let projects = filter_projects(&self.projects_of(&env), &filter);
+                            let place = self.new_session.as_ref().and_then(|dialog| select_shown(&projects, &dialog.place));
+                            if let Some(dialog) = &mut self.new_session {
+                                dialog.place = place;
+                                dialog.error = None;
+                            }
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
             }
         }
@@ -465,7 +546,34 @@ impl Shell {
 
         // Projects of the environment, another folder, a new folder.
         let place = dialog.place.clone();
-        let projects = self.projects_of(&env_id);
+        let editing_path = matches!(place, Some(Place::Folder | Place::New));
+        let all_projects = self.projects_of(&env_id);
+        let projects = filter_projects(&all_projects, &dialog.filter.text);
+        let filter = (!all_projects.is_empty()).then(|| {
+            let filter_focused = focused && !editing_path;
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .bg(theme.editor_bg)
+                .border_1()
+                .border_color(if filter_focused { theme.accent } else { theme.border })
+                .overflow_hidden()
+                .child(icon("general/search", &theme))
+                .child(if dialog.filter.text.is_empty() {
+                    div().text_color(theme.text_muted).child(t("new.filter_projects")).into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .children(text_field_children(&dialog.filter, theme.text, theme.text, super::text_selection(&theme), theme.caret, 16., filter_focused))
+                        .into_any_element()
+                })
+        });
         let project_list = div()
             .id("new-projects")
             .flex()
@@ -473,6 +581,9 @@ impl Shell {
             .gap(px(4.))
             .max_h(px(220.))
             .overflow_y_scroll()
+            .when(projects.is_empty() && !all_projects.is_empty(), |this| {
+                this.child(div().px(px(10.)).py(px(6.)).text_size(px(12.)).text_color(theme.text_muted).child(t("no_results")))
+            })
             .children(projects.into_iter().map(|(name, root)| {
                 let chosen = matches!(&place, Some(Place::Project(selected)) if library::folder_key(selected) == library::folder_key(&root));
                 let target = root.clone();
@@ -616,6 +727,7 @@ impl Shell {
             .child(harness_row)
             .children(install)
             .child(section("new.project"))
+            .children(filter)
             .child(project_list)
             .child(other_row)
             .children(path_field)
@@ -644,7 +756,7 @@ impl Shell {
 mod tests {
     use model::{EnvId, HarnessKind, SessionKey, SessionSummary, SourceStamp};
 
-    use super::{Place, collect_projects, install_command, own_branch_for};
+    use super::{Place, collect_projects, filter_projects, install_command, own_branch_for, select_shown, step_project};
 
     fn summary_at(id: &str, cwd: &str, updated_ms: i64) -> SessionSummary {
         SessionSummary {
@@ -702,5 +814,58 @@ mod tests {
         assert_eq!(install_command(&HarnessKind::OpenCode, true), Some("npm install -g @opencode/cli"));
         assert_eq!(install_command(&HarnessKind::OpenCode, false), Some("curl -fsSL https://opencode.ai/v2/install | bash"), "OpenCode 2, not 1");
         assert_eq!(install_command(&HarnessKind::DeepSeek, false), None, "no known installer: the docs say how");
+    }
+
+    fn project(name: &str, root: &str) -> (String, String) {
+        (name.to_owned(), root.to_owned())
+    }
+
+    /// The filter finds a project by its name or its root, case aside; every word must be
+    /// in one of them.
+    #[test]
+    fn the_filter_matches_names_and_roots_case_aside() {
+        let projects = vec![project("alpha", "/home/alice/work/alpha"), project("beta", "/home/alice/work/beta"), project("gamma", "/srv/tools/gamma")];
+        assert_eq!(filter_projects(&projects, ""), projects, "no filter shows every project");
+        assert_eq!(filter_projects(&projects, "ALP"), vec![project("alpha", "/home/alice/work/alpha")], "by name, case aside");
+        assert_eq!(
+            filter_projects(&projects, "WORK"),
+            vec![project("alpha", "/home/alice/work/alpha"), project("beta", "/home/alice/work/beta")],
+            "by root, case aside"
+        );
+        assert_eq!(filter_projects(&projects, "srv tools"), vec![project("gamma", "/srv/tools/gamma")], "every word is looked for");
+        assert_eq!(filter_projects(&projects, "alice beta"), vec![project("beta", "/home/alice/work/beta")]);
+        assert!(filter_projects(&projects, "nothing").is_empty());
+    }
+
+    /// Up and down walk the projects the filter shows, from the first or the last when none
+    /// is chosen or the chosen one is not shown.
+    #[test]
+    fn arrows_step_through_the_filtered_projects() {
+        let projects = vec![project("alpha", "/work/alpha"), project("beta", "/work/beta")];
+        let first = Some(Place::Project("/work/alpha".into()));
+        let second = Some(Place::Project("/work/beta".into()));
+        assert_eq!(step_project(&projects, &None, 1), first, "down starts at the first");
+        assert_eq!(step_project(&projects, &None, -1), second, "up starts at the last");
+        assert_eq!(step_project(&projects, &first, 1), second);
+        assert_eq!(step_project(&projects, &first, -1), first, "up at the first stays there");
+        assert_eq!(step_project(&projects, &second, 1), second, "down at the last stays there");
+        assert_eq!(step_project(&projects, &second, -1), first);
+        let gone = Some(Place::Project("/work/gamma".into()));
+        assert_eq!(step_project(&projects, &gone, 1), first, "a filtered-out choice starts over");
+        assert_eq!(step_project(&projects, &gone, -1), second);
+        assert_eq!(step_project(&[], &None, 1), None, "nothing to choose");
+    }
+
+    /// A filter that hides the chosen project takes the first one it shows; a filter that
+    /// hides every project leaves nothing chosen.
+    #[test]
+    fn a_filter_that_hides_the_chosen_project_chooses_the_first_shown() {
+        let projects = vec![project("alpha", "/work/alpha"), project("beta", "/work/beta")];
+        let first = Some(Place::Project("/work/alpha".into()));
+        let second = Some(Place::Project("/work/beta".into()));
+        assert_eq!(select_shown(&projects, &second), second, "a choice that still shows stays");
+        assert_eq!(select_shown(&projects, &Some(Place::Project("/work/gamma".into()))), first);
+        assert_eq!(select_shown(&projects, &None), first);
+        assert_eq!(select_shown(&[], &second), None);
     }
 }

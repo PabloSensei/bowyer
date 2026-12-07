@@ -14,7 +14,7 @@ use library::{
 };
 use model::{
     ContextBreakdown, ContextPart, FileChange, HarnessKind, Role, SessionKey, SessionSummary, TaskRun, TaskStatus,
-    Transcript, TurnState,
+    Transcript, TurnState, Usage,
 };
 use ui_kit::prelude::*;
 use ui_kit::*;
@@ -38,6 +38,7 @@ mod change_tree;
 mod changes_view;
 mod cost_view;
 mod files_view;
+mod find_bar;
 mod live_view;
 mod memory_view;
 mod drop_view;
@@ -47,6 +48,7 @@ mod awake_view;
 mod context_menu;
 mod selection;
 mod settings_view;
+mod templates;
 mod theme_editor;
 mod theme_import;
 mod titlebar;
@@ -304,6 +306,118 @@ fn tokens_text(tokens: u64) -> String {
     }
 }
 
+/// One bucket of the token usage of a session: the table and the bar share these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenBucket {
+    Input,
+    Output,
+    CacheRead,
+    CacheWrite,
+}
+
+impl TokenBucket {
+    /// The order of the breakdown table.
+    const ALL: [TokenBucket; 4] = [TokenBucket::Input, TokenBucket::Output, TokenBucket::CacheRead, TokenBucket::CacheWrite];
+    /// The order of the bar: the cache first, the output last.
+    const BAR: [TokenBucket; 4] = [TokenBucket::CacheRead, TokenBucket::Input, TokenBucket::CacheWrite, TokenBucket::Output];
+
+    fn tokens(self, usage: &Usage) -> u64 {
+        match self {
+            TokenBucket::Input => usage.input,
+            TokenBucket::Output => usage.output,
+            TokenBucket::CacheRead => usage.cache_read,
+            TokenBucket::CacheWrite => usage.cache_write,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        t(match self {
+            TokenBucket::Input => "tokens.input",
+            TokenBucket::Output => "tokens.output",
+            TokenBucket::CacheRead => "tokens.cache_read",
+            TokenBucket::CacheWrite => "tokens.cache_write",
+        })
+    }
+}
+
+/// A segment of the tokens bar and a row of its table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TokenSlice {
+    bucket: TokenBucket,
+    tokens: u64,
+    /// The true share of all tokens, 0..=1.
+    share: f32,
+    /// The share of the bar, 0..=1. A non-zero bucket keeps at least
+    /// [`MIN_TOKEN_SLICE`] of the width, so that a small count stays visible beside a huge one.
+    bar: f32,
+}
+
+/// The smallest part of the bar a non-zero bucket takes: 2% of its width.
+const MIN_TOKEN_SLICE: f32 = 0.02;
+
+/// All tokens a session spent: the prompt it sent and what came back.
+fn token_total(usage: &Usage) -> u64 {
+    usage.input.saturating_add(usage.output).saturating_add(usage.cache_read).saturating_add(usage.cache_write)
+}
+
+/// The shares of the four buckets, in the order of the breakdown table. Every non-zero
+/// bucket gets `MIN_TOKEN_SLICE` of the bar, and the rest is split by the true counts, so
+/// the segments always fill the bar exactly.
+fn token_slices(usage: &Usage) -> [TokenSlice; 4] {
+    let total = token_total(usage);
+    let nonzero = TokenBucket::ALL.iter().filter(|bucket| bucket.tokens(usage) > 0).count() as f32;
+    let reserved = MIN_TOKEN_SLICE * nonzero;
+    let rest = 1.0 - reserved;
+    TokenBucket::ALL.map(|bucket| {
+        let tokens = bucket.tokens(usage);
+        if total == 0 || tokens == 0 {
+            return TokenSlice { bucket, tokens, share: 0.0, bar: 0.0 };
+        }
+        let share = (tokens as f64 / total as f64) as f32;
+        TokenSlice { bucket, tokens, share, bar: MIN_TOKEN_SLICE + rest * share }
+    })
+}
+
+/// The share of the prompt that came from the cache, in whole percent. `None` when there
+/// is no prompt yet or nothing was read from the cache.
+fn cache_hit_percent(usage: &Usage) -> Option<u8> {
+    let prompt = usage.input.saturating_add(usage.cache_read).saturating_add(usage.cache_write);
+    if prompt == 0 || usage.cache_read == 0 {
+        return None;
+    }
+    let percent = (usage.cache_read as f64 * 100.0 / prompt as f64).round().clamp(0.0, 100.0);
+    Some(percent as u8)
+}
+
+/// The percentage of a row, short enough for a fixed column: whole percent from 10% up,
+/// a tenth below that, and `<0.1%` for a sliver that rounding would hide.
+fn share_text(share: f32) -> String {
+    let percent = share * 100.0;
+    if percent <= 0.0 {
+        "0%".to_owned()
+    } else if percent < 0.05 {
+        "<0.1%".to_owned()
+    } else if percent < 9.95 {
+        format!("{percent:.1}%")
+    } else if percent < 99.95 {
+        format!("{percent:.0}%")
+    } else {
+        "100%".to_owned()
+    }
+}
+
+/// The colour of a bucket in the bar and in the table: the cache in the green of a saving,
+/// the input in the blue of information, the write in the amber of a cost, and the output
+/// in a calm violet that stays apart from the three.
+fn token_color(bucket: TokenBucket, theme: &Theme) -> Hsla {
+    match bucket {
+        TokenBucket::CacheRead => theme.success,
+        TokenBucket::Input => theme.info,
+        TokenBucket::CacheWrite => theme.warning_mark,
+        TokenBucket::Output => theme.number,
+    }
+}
+
 /// A row of the flattened tree or of the search results.
 #[derive(Clone)]
 struct Row {
@@ -373,6 +487,27 @@ fn row_status(turn: Option<model::TurnState>, updated_ms: i64, now: i64) -> Opti
     }
 }
 
+/// Whether a watched session that changed status now waits for the user with an answer
+/// they have not seen: it was tracked before, it stopped working, and it is not the session
+/// on screen. The first look at a session marks nothing, so a start marks nothing.
+fn unread_after(previous: Option<Option<RowStatus>>, status: Option<RowStatus>, open: bool) -> bool {
+    let Some(previous) = previous else { return false };
+    !open && previous != status && matches!(status, Some(RowStatus::Waiting | RowStatus::YourTurn))
+}
+
+/// Records an answer that finished while another session was on screen. The session on
+/// screen is read as it answers.
+fn mark_unread(unread: &mut HashSet<SessionKey>, key: &SessionKey, open: Option<&SessionKey>) {
+    if open != Some(key) {
+        unread.insert(key.clone());
+    }
+}
+
+/// The user opened `key`: its answer is read.
+fn mark_read(unread: &mut HashSet<SessionKey>, key: &SessionKey) {
+    unread.remove(key);
+}
+
 /// The key of the window's word for a group the library names itself: the pinned and the
 /// recent sessions, this computer, and a project without a folder.
 fn group_label_key(node: &TreeNode) -> Option<&'static str> {
@@ -415,6 +550,79 @@ impl Render for Ghost {
 enum RenameTarget {
     Folder(FolderId),
     Session(SessionKey),
+}
+
+/// The sessions the user opened, in the order they opened them, and the ones visited most
+/// recently: Alt+Left and Alt+Right walk the first list, Ctrl+Tab toggles the second.
+#[derive(Default)]
+struct SessionHistory {
+    /// The places visited, oldest first, with `cursor` at the one shown.
+    entries: Vec<SessionKey>,
+    cursor: usize,
+    /// The sessions visited most recently, the latest first, for Ctrl+Tab.
+    recent: Vec<SessionKey>,
+}
+
+/// How many sessions the history keeps.
+const SESSION_HISTORY: usize = 50;
+
+impl SessionHistory {
+    /// Records opening `key` normally: the places after the shown one are given up, and a
+    /// session opened twice in a row is one visit.
+    fn visit(&mut self, key: SessionKey) {
+        self.remember(&key);
+        self.entries.truncate(self.cursor + 1);
+        if self.entries.get(self.cursor) != Some(&key) {
+            self.entries.push(key);
+            if self.entries.len() > SESSION_HISTORY {
+                let extra = self.entries.len() - SESSION_HISTORY;
+                self.entries.drain(..extra);
+            }
+        }
+        self.cursor = self.entries.len().saturating_sub(1);
+    }
+
+    /// Puts `key` at the front of the recent list.
+    fn remember(&mut self, key: &SessionKey) {
+        self.recent.retain(|seen| seen != key);
+        self.recent.insert(0, key.clone());
+        self.recent.truncate(SESSION_HISTORY);
+    }
+
+    /// Steps back to the session visited before the shown one.
+    fn go_back(&mut self) -> Option<SessionKey> {
+        if self.cursor == 0 {
+            return None;
+        }
+        self.cursor -= 1;
+        let key = self.entries[self.cursor].clone();
+        self.remember(&key);
+        Some(key)
+    }
+
+    /// Steps forward to the session left after going back.
+    fn go_forward(&mut self) -> Option<SessionKey> {
+        let key = self.entries.get(self.cursor + 1).cloned()?;
+        self.cursor += 1;
+        self.remember(&key);
+        Some(key)
+    }
+
+    /// The session visited most recently that is not `current`, for Ctrl+Tab: pressing it
+    /// twice toggles between the two latest sessions.
+    fn previous(&self, current: Option<&SessionKey>) -> Option<SessionKey> {
+        self.recent.iter().find(|key| current != Some(*key)).cloned()
+    }
+}
+
+/// The prompt to jump to from where the conversation is scrolled: the one before (`step`
+/// below zero) or after it, in a list of prompt places in order.
+fn step_prompt_index(prompts: &[usize], current_top: usize, step: isize) -> Option<usize> {
+    match step.signum() {
+        -1 => prompts.iter().rev().copied().find(|ix| *ix < current_top),
+        1 => prompts.iter().copied().find(|ix| *ix > current_top),
+        _ => None,
+    }
 }
 
 /// A session loaded for the centre and right panes.
@@ -702,6 +910,11 @@ pub struct Shell {
     settings: Option<settings_view::SettingsPage>,
     settings_scroll: ScrollHandle,
     settings_dir: PathBuf,
+    /// The prompts the composer offers after `/`, from the library.
+    templates: Vec<templates::PromptTemplate>,
+    /// The form of the Prompts page of the settings, and which of its fields has the keys.
+    template_form: settings_view::TemplateForm,
+    template_focus: FocusHandle,
     /// The shells of this computer, found when the terminal settings first open.
     shells: Option<Vec<terminal::Shell>>,
     updates: update_view::UpdateState,
@@ -728,6 +941,8 @@ pub struct Shell {
     ranked: Option<(String, Vec<SessionKey>)>,
     /// The number of the latest search: an older one that finishes later is dropped.
     search_seq: u64,
+    /// The bar that finds text in the open conversation, Ctrl+F.
+    find_bar: find_bar::FindBar,
 
     renaming: Option<(RenameTarget, TextField)>,
     rename_focus: FocusHandle,
@@ -735,6 +950,8 @@ pub struct Shell {
     new_session: Option<new_session::NewSession>,
 
     selected: Option<SessionKey>,
+    /// The sessions opened in order, for Alt+Left, Alt+Right and Ctrl+Tab.
+    history: SessionHistory,
     open: Option<OpenSession>,
     loading: bool,
     load_generation: u64,
@@ -750,6 +967,9 @@ pub struct Shell {
     open_runs: HashSet<(usize, usize)>,
     open_calls: HashSet<(usize, usize, usize)>,
     open_thinking: HashSet<(usize, usize)>,
+    /// Command rows of the right pane whose whole command line and output are open, by
+    /// their key (`live:` or `done:` and the tool call id).
+    open_commands: HashSet<String>,
     /// Compaction summaries the reader unfolded; the rest show only their title.
     open_summaries: HashSet<usize>,
     show_tools: bool,
@@ -803,6 +1023,11 @@ pub struct Shell {
     selection: Option<selection::TextSelection>,
     /// A file an answer names, right-clicked: its path on this computer and where the menu opens.
     path_menu: Option<(std::path::PathBuf, Point<Pixels>)>,
+    /// The menu of the project badge in the conversation header.
+    project_menu: bool,
+    /// When a press outside closed the project menu, so the click on the badge that follows
+    /// (the press arrives first) does not open it again at once.
+    project_menu_closed_at: Option<std::time::Instant>,
     /// The blocks of text drawn in the last frame, for a selection whose end is over none.
     drawn_text: selection::DrawnText,
     /// Where the pointer is while a selection is dragged at the edge of the conversation.
@@ -825,9 +1050,13 @@ pub struct Shell {
     remote_written: HashMap<(model::EnvId, String), i64>,
     /// The code block copied last, for its "Copied" mark.
     copied: Option<(usize, std::time::Instant)>,
+    /// The command copied last, for its "Copied" mark.
+    copied_command: Option<(String, std::time::Instant)>,
     /// The last status of each watched session (pinned or open), to see it change.
     statuses: HashMap<SessionKey, Option<RowStatus>>,
     statuses_seeded: bool,
+    /// Sessions that finished an answer while another one was on screen.
+    unread: HashSet<SessionKey>,
     /// The terminals of the window, as tabs of the panel under the conversation.
     terminals: Vec<Entity<terminal_view::TermView>>,
     /// The tab each session's panel shows, and the sessions whose panel is open: switching
@@ -890,8 +1119,13 @@ pub struct Shell {
     /// The memory server over HTTP and the tunnels that bring it to SSH hosts.
     memory_link: memory_tunnel::MemoryLink,
     next_run: u64,
-    /// What was typed in the composer of each session the user left, with its attachments.
-    drafts: std::collections::HashMap<SessionKey, (TextField, Vec<composer::Attached>)>,
+    /// The text typed in the composer of each session the user left, waiting for their
+    /// return. A session still open keeps its text in the composer, not here.
+    composer_drafts: composer::ComposerDrafts,
+    /// The files attached to the composer of each session the user left.
+    draft_attachments: HashMap<SessionKey, Vec<composer::Attached>>,
+    /// The prompts sent from the composer, walked by Up and Down.
+    prompt_history: composer::PromptHistory,
     permission: Permission,
     /// The list of the composer that is open: models, efforts or permissions, and the
     /// buttons the lists open under (in that order).
@@ -988,6 +1222,7 @@ impl Shell {
             .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
             .map(|ids| ids.into_iter().collect())
             .unwrap_or_default();
+        let templates = templates::parse_templates(library.setting(templates::SETTING).as_deref());
         let catalog = ThemeCatalog::load(&settings_dir);
         launch::set_local_shell(library.setting("terminal.shell").filter(|line| !line.is_empty()));
         let mut shell = Self {
@@ -1005,6 +1240,9 @@ impl Shell {
             settings: None,
             settings_scroll: ScrollHandle::new(),
             settings_dir: settings_dir.clone(),
+            templates,
+            template_form: Default::default(),
+            template_focus: cx.focus_handle(),
             shells: None,
             updates: Default::default(),
             sort,
@@ -1021,10 +1259,12 @@ impl Shell {
             hits: None,
             ranked: None,
             search_seq: 0,
+            find_bar: find_bar::FindBar::new(cx.focus_handle()),
             renaming: None,
             rename_focus: cx.focus_handle(),
             new_session: None,
             selected: None,
+            history: SessionHistory::default(),
             open: None,
             loading: false,
             load_generation: 0,
@@ -1036,6 +1276,7 @@ impl Shell {
             open_runs: HashSet::new(),
             open_calls: HashSet::new(),
             open_thinking: HashSet::new(),
+            open_commands: HashSet::new(),
             open_summaries: HashSet::new(),
             show_tools: false,
             info_scroll: ScrollHandle::new(),
@@ -1072,6 +1313,8 @@ impl Shell {
             context_menu: None,
             selection: None,
             path_menu: None,
+            project_menu: false,
+            project_menu_closed_at: None,
             drawn_text: Default::default(),
             autoscroll: None,
             autoscrolling: false,
@@ -1080,8 +1323,10 @@ impl Shell {
             ranker_menu: None,
             poll_ticks: 0,
             copied: None,
+            copied_command: None,
             statuses: HashMap::new(),
             statuses_seeded: false,
+            unread: HashSet::new(),
             attention: None,
             terminals: Vec::new(),
             active_terminal: HashMap::new(),
@@ -1115,7 +1360,9 @@ impl Shell {
             harness_versions: Default::default(),
             memory_link: Default::default(),
             next_run: 1,
-            drafts: Default::default(),
+            composer_drafts: Default::default(),
+            draft_attachments: Default::default(),
+            prompt_history: Default::default(),
             // Turns from the window run with everything allowed unless the user picks otherwise.
             permission: Permission::Bypass,
             composer_menu: None,
@@ -1269,6 +1516,21 @@ impl Shell {
         self.summaries = summaries;
         self.started = started;
         self.apply_remote_watch(true);
+        // An unread mark for a session the library no longer has goes with it; a live turn
+        // may name a session a scan has not brought yet.
+        let stale: Vec<SessionKey> = self
+            .unread
+            .iter()
+            .filter(|key| {
+                !self.summaries.iter().any(|summary| summary.key == **key)
+                    && !self.runs.iter().any(|run| run.key == **key)
+                    && !self.open.as_ref().is_some_and(|open| open.summary.key == **key)
+            })
+            .cloned()
+            .collect();
+        for key in stale {
+            self.unread.remove(&key);
+        }
         // The open remote session knows its state better than the last scan of its host.
         if let Some(open) = &self.open
             && !open.summary.key.env.is_local()
@@ -1532,7 +1794,8 @@ impl Shell {
             && self.selected.as_ref() == Some(key)
         {
             let key = key.clone();
-            self.open_session(key, cx);
+            // A load tried again is not a new visit.
+            self.show_session(key, cx);
         }
     }
 
@@ -1623,11 +1886,13 @@ impl Shell {
                 Some(RowStatus::YourTurn) => Some(Call::YourTurn),
                 _ => None,
             };
-            if let Some(call) = call
-                && self.statuses_seeded
-                && before.flatten() != status
-            {
-                self.call_attention(Some(key), call);
+            if self.statuses_seeded && before.flatten() != status {
+                if unread_after(before, status, open.as_ref() == Some(&key)) {
+                    self.unread.insert(key.clone());
+                }
+                if let Some(call) = call {
+                    self.call_attention(Some(key), call);
+                }
             }
         }
         self.statuses_seeded = true;
@@ -2202,15 +2467,85 @@ impl Shell {
         }
     }
 
+    /// Opens a session the user picked: the history records the visit and the places
+    /// after the shown one are given up.
     fn open_session(&mut self, key: SessionKey, cx: &mut Context<Self>) {
         if self.selected.as_ref() == Some(&key) && (self.open.is_some() || self.loading) {
             return;
         }
+        self.history.visit(key.clone());
+        self.show_session(key, cx);
+    }
+
+    /// Opens a session the history picked, without recording a visit: the forward places
+    /// stay, so Alt+Left and Alt+Right keep walking the same list.
+    fn open_session_from_history(&mut self, key: SessionKey, cx: &mut Context<Self>) {
+        self.show_session(key, cx);
+    }
+
+    /// Walks the sessions opened before or after the shown one, skipping the ones the
+    /// library no longer has.
+    fn navigate_sessions(&mut self, step: isize, cx: &mut Context<Self>) {
+        loop {
+            let key = if step < 0 { self.history.go_back() } else { self.history.go_forward() };
+            let Some(key) = key else {
+                cx.notify();
+                return;
+            };
+            if self.summaries.iter().any(|summary| summary.key == key) {
+                self.open_session_from_history(key, cx);
+                return;
+            }
+        }
+    }
+
+    /// Switches to the session visited most recently before this one: Ctrl+Tab again
+    /// toggles back to the one just left. Sessions the library no longer has are skipped.
+    fn switch_recent_session(&mut self, cx: &mut Context<Self>) {
+        let mut skip = self.selected.clone();
+        loop {
+            let Some(key) = self.history.previous(skip.as_ref()) else {
+                return;
+            };
+            if self.summaries.iter().any(|summary| summary.key == key) {
+                self.open_session_from_history(key, cx);
+                return;
+            }
+            skip = Some(key);
+        }
+    }
+
+    /// Scrolls the conversation to its previous (up) or next (down) prompt, at the top of
+    /// the view; at the first or last prompt it stays there.
+    fn jump_prompt(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let prompts: Vec<usize> = open.items.iter().enumerate().filter(|(_, item)| item.prompt.is_some()).map(|(ix, _)| ix).collect();
+        let (Some(&first), Some(&last)) = (prompts.first(), prompts.last()) else {
+            return;
+        };
+        let top = open.list.logical_scroll_top().item_ix;
+        let target = step_prompt_index(&prompts, top, step).unwrap_or(if step < 0 { first } else { last });
+        open.list.pause_following_tail();
+        open.list.scroll_to(ListOffset { item_ix: target, offset_in_item: px(0.) });
+        cx.notify();
+    }
+
+    fn show_session(&mut self, key: SessionKey, cx: &mut Context<Self>) {
+        mark_read(&mut self.unread, &key);
         // A branch begun in another session is given up.
         self.branch = self.branch.take().filter(|(branched, ..)| *branched == key);
         self.turn_view = self.turn_view.take().filter(|view| view.key() == &key);
         self.spend_view = None;
+        self.project_menu = false;
+        self.project_menu_closed_at = None;
         self.selected = Some(key.clone());
+        // Another session has other items: a find bar left over the last one means nothing
+        // here.
+        if self.open.as_ref().is_none_or(|open| open.summary.key != key) {
+            self.find_bar.close();
+        }
         // The user went to another session: the one a finished turn wanted to show again
         // stays where it is.
         if self.pending_open.as_ref().is_some_and(|pending| *pending != key) {
@@ -2321,7 +2656,8 @@ impl Shell {
                                 this.update(cx, |this, cx| {
                                     if this.selected.as_ref() == Some(&key) && this.runs.iter().any(|run| run.finished && run.key == key) {
                                         this.selected = None;
-                                        this.open_session(key, cx);
+                                        // Reading the session again is not a new visit.
+                                        this.show_session(key, cx);
                                     }
                                 })
                                 .ok();
@@ -2389,6 +2725,13 @@ impl Shell {
                             failed: loaded.transcript.failed_turn.clone(),
                             run: None,
                         });
+                        // A find bar open while the same session is read again finds its
+                        // matches in the items just read.
+                        if this.find_bar.is_open()
+                            && let Some(items) = this.open.as_ref().map(|open| open.items.clone())
+                        {
+                            this.find_bar.recompute(&items);
+                        }
                         // Each session read (a turn may have added a server) reads the
                         // extensions again, while the panel is open.
                         this.extensions_of = None;
@@ -2686,11 +3029,83 @@ impl Shell {
         .detach();
     }
 
+    /// Whether the shortcuts of the conversation reach it: no dialog, menu or panel over
+    /// it holds the keys.
+    fn conversation_keys_free(&self, window: &Window, cx: &App) -> bool {
+        self.settings.is_none()
+            && self.new_session.is_none()
+            && self.ssh_form.is_none()
+            && self.viewer.is_none()
+            && self.mission.is_none()
+            && self.quit_ask.is_none()
+            && self.skill_ask.is_none()
+            && self.renaming.is_none()
+            && self.context_menu.is_none()
+            && !self.search_focus.is_focused(window)
+            && !self.terminal_focused(window, cx)
+    }
+
     /// Window shortcuts that work wherever the focus is, before text fields see the key.
     fn root_capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         if self.ssh_form.is_some() {
             return;
+        }
+        // The project menu keeps Escape before anything else takes it: a turn at work would
+        // otherwise stop, and the menu would stay open.
+        if stroke.key == "escape" && self.project_menu && self.settings.is_none() && self.viewer.is_none() && self.mission.is_none() {
+            self.project_menu = false;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        // Escape closes the find bar of the conversation before a turn at work ever stops,
+        // and Ctrl+F (Cmd+F) opens it over the open conversation.
+        if stroke.key == "escape" && self.find_bar.is_open() && self.find_bar_keys_free() {
+            self.close_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if (stroke.modifiers.control || stroke.modifiers.platform)
+            && !stroke.modifiers.alt
+            && !stroke.modifiers.shift
+            && stroke.key == "f"
+            && self.find_bar_available()
+        {
+            self.open_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Alt+Up and Alt+Down walk the prompts of the conversation; Alt+Left and Alt+Right
+        // walk the sessions opened lately, and Ctrl+Tab toggles the last two.
+        if self.conversation_keys_free(window, cx) {
+            let alt = stroke.modifiers.alt && !stroke.modifiers.control && !stroke.modifiers.shift;
+            let plain = stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.shift;
+            if alt && stroke.key == "up" && self.open.is_some() {
+                self.jump_prompt(-1, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if alt && stroke.key == "down" && self.open.is_some() {
+                self.jump_prompt(1, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if alt && stroke.key == "left" {
+                self.navigate_sessions(-1, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if alt && stroke.key == "right" {
+                self.navigate_sessions(1, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if plain && stroke.key == "tab" {
+                self.switch_recent_session(cx);
+                cx.stop_propagation();
+                return;
+            }
         }
         if stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.shift && stroke.key == "`" {
             self.toggle_terminal(window, cx);
@@ -2850,8 +3265,13 @@ impl Shell {
         self.open_runs.clear();
         self.open_calls.clear();
         self.open_thinking.clear();
+        self.open_commands.clear();
+        self.copied_command = None;
         self.open_summaries.clear();
         self.selection = None;
+        self.find_bar.close();
+        self.project_menu = false;
+        self.project_menu_closed_at = None;
     }
 
     fn toggle_extensions(&mut self, cx: &mut Context<Self>) {
@@ -3481,6 +3901,7 @@ impl Shell {
         let theme = *cx.global::<Theme>();
         let Some(row) = self.rows.get(ix).cloned() else { return div().into_any_element() };
         let selected = matches!(&row.kind, TreeNodeKind::Session(key) if self.selected.as_ref() == Some(key));
+        let unread = matches!(&row.kind, TreeNodeKind::Session(key) if self.unread.contains(key));
         let renaming = self.renaming.as_ref().filter(|(target, _)| match (target, &row.kind) {
             (RenameTarget::Folder(a), TreeNodeKind::Folder(b)) => a == b,
             (RenameTarget::Session(a), TreeNodeKind::Session(b)) => a == b,
@@ -3501,6 +3922,17 @@ impl Shell {
                 .border_1()
                 .border_color(theme.accent)
                 .children(text_field_children(field, theme.text, theme.text, text_selection(&theme), theme.caret, 16., self.rename_focus.is_focused(window)))
+                .into_any_element(),
+            None if unread => div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .flex_1()
+                .min_w_0()
+                .text_color(theme.text)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(div().size(px(6.)).flex_none().rounded(px(3.)).bg(theme.accent))
+                .child(div().min_w_0().truncate().child(row.label.clone()))
                 .into_any_element(),
             None => div().flex_1().min_w_0().truncate().child(row.label.clone()).into_any_element(),
         };
@@ -3842,9 +4274,10 @@ impl Shell {
 
     fn render_conversation_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = *cx.global::<Theme>();
-        let pane = island(&theme).flex_1().min_w_0().h_full().bg(theme.editor_bg);
+        let pane = island(&theme).relative().flex_1().min_w_0().h_full().bg(theme.editor_bg);
         let worktree_chip = self.render_worktree_chip(&theme, cx);
         let worktree_menu = self.render_worktree_menu(&theme, cx);
+        let project_menu = self.render_project_menu(&theme, cx);
         let Some(open) = &self.open else {
             if !self.loading
                 && let Some(error) = self.load_error.clone()
@@ -3891,7 +4324,16 @@ impl Shell {
                     .gap(px(10.))
                     .min_w_0()
                     .child(env_badge(&summary.key.env, &theme))
-                    .children(project_badge(summary.cwd.as_deref(), &theme))
+                    .children(project_badge(summary.cwd.as_deref(), &theme, self.project_menu).map(|badge| {
+                        badge.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            // A press outside closed the menu just before this click.
+                            if this.project_menu_closed_at.take().is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500)) {
+                                return;
+                            }
+                            this.project_menu = !this.project_menu;
+                            cx.notify();
+                        }))
+                    }))
                     .children(worktree_chip)
                     .child(badge(&summary.key.harness, harness_color(&summary.key.harness)))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).truncate().child(title))
@@ -3955,16 +4397,96 @@ impl Shell {
             .or_else(|| self.render_spend_view(cx));
         let turn_shown = self.turn_view_shown() || self.spend_view.is_some();
         let composer = self.render_composer(window, cx);
+        let find_bar = self.render_find_bar(window, cx);
         pane.drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(theme.accent))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
             .child(header)
+            .children(find_bar)
             .when_some(preview, |this, preview| this.child(preview))
             .when(self.preview.is_none() && self.diff_view.is_none() && self.commit_view.is_none() && !turn_shown, |this| {
-                this.child(div().relative().flex_1().min_h_0().child(list).children(jump_down).children(extensions).children(worktree_menu))
+                this.child(div().relative().flex_1().min_h_0().child(list).children(jump_down).children(worktree_menu))
             })
             .child(composer)
+            .children(project_menu)
+            .children(extensions)
+    }
+
+    /// The menu of the project badge: the folder of the open session, to copy its path, show
+    /// it in the file manager, or start a session of the same harness in it.
+    fn render_project_menu(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.project_menu {
+            return None;
+        }
+        let open = self.open.as_ref()?;
+        let cwd = open.summary.cwd.clone().filter(|cwd| !cwd.is_empty())?;
+        let local = open.summary.key.env.is_local();
+        let start = library::SessionStart {
+            env: open.summary.key.env.clone(),
+            harness: open.summary.key.harness.clone(),
+            cwd: library::project_root(&cwd).0.to_owned(),
+        };
+        let theme = *theme;
+        let hover = theme.selection_hover;
+        let item = move |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .hover(move |style| style.bg(hover))
+                .child(label)
+        };
+        let copied = cwd.clone();
+        let folder = cwd.clone();
+        let mut menu = div()
+            .id("project-menu")
+            .absolute()
+            .top(px(56.))
+            .left(px(16.))
+            .w(px(280.))
+            .max_w(relative(0.9))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .bg(theme.popup_bg)
+            .border_1()
+            .border_color(theme.popup_border)
+            .shadow(popup_shadow(&theme))
+            .text_size(px(12.5))
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_project_menu(cx)))
+            .child(div().min_w_0().truncate().px(px(10.)).py(px(4.)).text_size(px(11.)).text_color(theme.text_muted).child(selection::path_tail(&cwd, 36)))
+            .child(item("project-copy", t("project.copy_path")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                this.status = Some(t("code.copied").to_owned());
+                this.project_menu = false;
+                cx.notify();
+            })));
+        if local {
+            menu = menu.child(item("project-open", t("project.open_folder")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                ui_kit::open_folder(std::path::Path::new(&folder));
+                this.project_menu = false;
+                cx.notify();
+            })));
+        }
+        menu = menu.child(item("project-new", t("project.new_session")).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.project_menu = false;
+            this.start_draft_at(start.clone(), window, cx);
+        })));
+        Some(menu.into_any_element())
+    }
+
+    /// Closes the project menu after a press outside it, remembering when, so the click on
+    /// the badge that follows the press does not open it again at once.
+    fn close_project_menu(&mut self, cx: &mut Context<Self>) {
+        self.project_menu = false;
+        self.project_menu_closed_at = Some(std::time::Instant::now());
+        cx.notify();
     }
 
     fn render_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -4065,7 +4587,7 @@ impl Shell {
         div()
             .id("extensions")
             .absolute()
-            .top(px(8.))
+            .top(px(56.))
             .right(px(12.))
             .w(px(380.))
             .flex()
@@ -4183,6 +4705,16 @@ impl Shell {
                 None => return div().into_any_element(),
             },
         };
+        // A find match, and the one shown now, tint the row so the reader sees where they
+        // landed: the shown one stronger, with an accent edge.
+        let find_match = self.find_bar.is_match(ix);
+        let find_current = self.find_bar.is_current(ix);
+        // The query of the find bar, painted inside the text of a match: the shown one
+        // stronger than the others.
+        let find = self.find_bar.active_query().map(|query| FindHighlight {
+            query,
+            background: theme.accent.opacity(if find_current { 0.38 } else { 0.22 }),
+        });
         let user = item.role == Role::User && !item.compact_summary;
         // A prompt of the history can start a branch, a new session before it, and shows
         // the files its turn changed.
@@ -4249,7 +4781,7 @@ impl Shell {
         let mut column = div().flex().flex_col().gap(px(8.)).min_w_0();
         if !item.compact_summary || summary_open {
             for (pi, piece) in item.pieces.iter().enumerate() {
-                column = column.child(self.render_piece(ix, pi, piece, user, cx));
+                column = column.child(self.render_piece(ix, pi, piece, user, find, cx));
             }
         }
         let content = if user {
@@ -4328,14 +4860,18 @@ impl Shell {
             .w_full()
             .flex()
             .justify_center()
+            .when(find_current, |this| {
+                this.bg(theme.accent.opacity(0.08)).border_l_2().border_color(theme.accent)
+            })
+            .when(find_match && !find_current, |this| this.bg(theme.accent.opacity(0.04)))
             .child(div().w_full().max_w(px(980.)).min_w_0().px(px(24.)).py(px(10.)).child(content))
             .into_any_element()
     }
 
-    fn render_piece(&self, ix: usize, pi: usize, piece: &Piece, user: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_piece(&self, ix: usize, pi: usize, piece: &Piece, user: bool, find: Option<FindHighlight>, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
         match piece {
-            Piece::Markdown(blocks) => self.markdown_view(blocks, ix * 1000 + pi, cx).into_any_element(),
+            Piece::Markdown(blocks) => self.markdown_view(blocks, ix * 1000 + pi, find, cx).into_any_element(),
             // One line, as wide as the column at most: a long one ends in an ellipsis.
             Piece::Notice(text) => div()
                 .flex()
@@ -4352,7 +4888,7 @@ impl Shell {
                         .text_size(px(11.))
                         .text_color(theme.text_muted)
                         .truncate()
-                        .child(text.clone()),
+                        .child(text_with_find(text, find)),
                 )
                 .into_any_element(),
             Piece::Image(_, Some((image, width, height))) => {
@@ -4416,7 +4952,7 @@ impl Shell {
                                 .text_size(px(12.5))
                                 .text_color(theme.text_secondary)
                                 .italic()
-                                .child(text.clone()),
+                                .child(text_with_find(text, find)),
                         )
                     })
                     .into_any_element()
@@ -4438,7 +4974,7 @@ impl Shell {
                     .hover(|style| style.bg(theme.hover))
                     .child(icon_sized(if unfolded { "general/chevronDown" } else { "general/chevronRight" }, 12., &theme))
                     .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} ", run.len())))
-                    .child(div().truncate().child(display::run_summary(run)))
+                    .child(div().truncate().child(text_with_find(&display::run_summary(run), find)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !this.open_runs.remove(&(ix, pi)) {
                             this.open_runs.insert((ix, pi));
@@ -4455,14 +4991,14 @@ impl Shell {
                     .gap(px(2.))
                     .child(header)
                     .when(unfolded, |this| {
-                        this.children(run.iter().enumerate().map(|(ci, tool)| self.render_tool(ix, pi, ci, tool, cx)))
+                        this.children(run.iter().enumerate().map(|(ci, tool)| self.render_tool(ix, pi, ci, tool, find, cx)))
                     })
                     .into_any_element()
             }
         }
     }
 
-    fn render_tool(&self, ix: usize, pi: usize, ci: usize, tool: &ToolView, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tool(&self, ix: usize, pi: usize, ci: usize, tool: &ToolView, find: Option<FindHighlight>, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
         let open = self.open_calls.contains(&(ix, pi, ci));
         let status_color = match &tool.result {
@@ -4482,8 +5018,8 @@ impl Shell {
             .text_size(px(12.))
             .hover(|style| style.bg(theme.hover))
             .child(div().size(px(6.)).flex_none().rounded_full().bg(status_color))
-            .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(tool.name.clone()))
-            .child(div().truncate().font_family(MONO).text_color(theme.text_muted).child(tool.summary.clone()))
+            .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(text_with_find(&tool.name, find)))
+            .child(div().truncate().font_family(MONO).text_color(theme.text_muted).child(text_with_find(&tool.summary, find)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if !this.open_calls.remove(&(ix, pi, ci)) {
                     this.open_calls.insert((ix, pi, ci));
@@ -4684,18 +5220,85 @@ impl Shell {
         let cost = self.render_cost(cx);
         let plan = self.render_plan(cx);
         let usage = open.usage;
-        let spend = section_body().child(
+        let tokens_total = token_total(&usage);
+        let slices = token_slices(&usage);
+        let cached = cache_hit_percent(&usage).map(|percent| {
             div()
                 .flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(stat("in", usage.input, &theme))
-                .child(stat("out", usage.output, &theme))
-                .child(stat("cache r", usage.cache_read, &theme))
-                .child(stat("cache w", usage.cache_write, &theme))
-                ,
-        );
-        let spend = self.fold("tokens", t("tokens"), None, spend, cx);
+                .items_center()
+                .h(px(20.))
+                .px(px(8.))
+                .rounded_full()
+                .bg(theme.success.opacity(0.14))
+                .font_family(MONO)
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.success)
+                .child(t("tokens.cached").replace("{n}", &percent.to_string()))
+        });
+        let header = div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(6.))
+                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(tokens_text(tokens_total)))
+                    .child(div().pb(px(2.)).text_size(px(12.)).text_color(theme.text_muted).child(t("total"))),
+            )
+            .children(cached);
+        let bar = div()
+            .flex()
+            .h(px(10.))
+            .w_full()
+            .rounded(px(5.))
+            .overflow_hidden()
+            .bg(theme.hover)
+            .children(TokenBucket::BAR.into_iter().filter_map(|bucket| {
+                let slice = slices.iter().find(|slice| slice.bucket == bucket)?;
+                (slice.bar > 0.0).then(|| div().h_full().w(relative(slice.bar)).bg(token_color(bucket, &theme)))
+            }));
+        let table = div().flex().flex_col().gap(px(2.)).children(slices.iter().map(|slice| {
+            let color = token_color(slice.bucket, &theme);
+            let empty = slice.tokens == 0;
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(20.))
+                .text_size(px(12.))
+                .child(div().size(px(8.)).flex_none().rounded_full().bg(color).when(empty, |this| this.opacity(0.35)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if empty { theme.text_muted } else { theme.text_secondary })
+                        .child(slice.bucket.label().to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(11.5))
+                        .when(!empty, |this| this.font_weight(FontWeight::MEDIUM))
+                        .text_color(if empty { theme.text_muted } else { theme.text })
+                        .child(tokens_text(slice.tokens)),
+                )
+                .child(
+                    div()
+                        .w(px(38.))
+                        .flex_none()
+                        .text_right()
+                        .font_family(MONO)
+                        .text_size(px(11.))
+                        .text_color(theme.text_muted)
+                        .child(share_text(slice.share)),
+                )
+        }));
+        let spend = self.fold("tokens", t("tokens"), None, section_body().child(header).child(bar).child(table), cx);
 
         let cwd = summary.cwd.clone().unwrap_or_default();
         let outputs = if open.changes.is_empty() {
@@ -4757,7 +5360,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .children(commands.iter().rev().take(commands_shown).map(|task| task_row(task, true, &theme)))
+                .children(commands.iter().rev().take(commands_shown).map(|task| self.command_row(task, false, None, &theme, cx)))
                 .children(commands_more)
                 .into_any_element()
         });
@@ -4867,14 +5470,15 @@ fn env_badge(env: &model::EnvId, theme: &Theme) -> impl IntoElement + use<> {
 }
 
 /// The project the open session runs in, shown next to its machine; hovering reveals the
-/// full folder path.
-fn project_badge(cwd: Option<&str>, theme: &Theme) -> Option<impl IntoElement + use<>> {
+/// full folder path, and a click opens the project's menu.
+fn project_badge(cwd: Option<&str>, theme: &Theme, open: bool) -> Option<Stateful<Div>> {
     let cwd = cwd.filter(|cwd| !cwd.is_empty())?;
     let root = library::project_root(cwd).0;
     let name = library::project_label(root);
     let label = if name.is_empty() { root.to_owned() } else { name };
     let tip = cwd.to_owned();
     let color = theme.text_secondary;
+    let hover = theme.hover;
     Some(
         div()
             .id("session-project")
@@ -4886,11 +5490,15 @@ fn project_badge(cwd: Option<&str>, theme: &Theme) -> Option<impl IntoElement + 
             .py(px(2.))
             .rounded(px(5.))
             .bg(color.opacity(0.14))
+            .when(open, |this| this.bg(hover))
             .text_color(color)
             .text_size(px(11.))
             .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
             .child(icon_sized("general/folder", 12., theme))
             .child(label)
+            .child("▾")
             .tooltip(move |_, cx| tooltip(tip.clone(), None, cx)),
     )
 }
@@ -4983,6 +5591,47 @@ impl Shell {
     }
 }
 
+/// The key of a command row's detail: a live task and the completed entry of the same call
+/// never share it, since the history read while a turn runs can list both.
+fn command_key(live: bool, id: &str) -> String {
+    format!("{}:{id}", if live { "live" } else { "done" })
+}
+
+/// How much of a command's output the detail under its row previews: about a screenful.
+const OUTPUT_PREVIEW_LINES: usize = 12;
+const OUTPUT_PREVIEW_CHARS: usize = 1000;
+
+/// The start of a command's output, at most [`OUTPUT_PREVIEW_LINES`] lines and
+/// [`OUTPUT_PREVIEW_CHARS`] bytes, ended by an ellipsis when there is more.
+fn command_output_preview(text: &str) -> String {
+    let mut shown = String::new();
+    let mut cut = false;
+    for (ix, line) in text.lines().enumerate() {
+        if ix == OUTPUT_PREVIEW_LINES {
+            cut = true;
+            break;
+        }
+        if ix > 0 {
+            shown.push('\n');
+        }
+        let room = OUTPUT_PREVIEW_CHARS.saturating_sub(shown.len());
+        if line.len() > room {
+            let mut end = room;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            shown.push_str(&line[..end]);
+            cut = true;
+            break;
+        }
+        shown.push_str(line);
+    }
+    if cut {
+        shown.push_str("\n…");
+    }
+    shown
+}
+
 /// A command or an agent of the session: whether it runs, ended or failed, and what it is.
 fn task_row(task: &TaskRun, command: bool, theme: &Theme) -> Div {
     let color = match task.status {
@@ -5013,19 +5662,6 @@ fn fact(label: &str, value: String, theme: &Theme) -> impl IntoElement {
         .text_size(px(12.5))
         .child(div().w(px(86.)).flex_none().text_color(theme.text_muted).child(label.to_owned()))
         .child(div().flex_1().min_w_0().truncate().child(value))
-}
-
-fn stat(label: &str, value: u64, theme: &Theme) -> impl IntoElement {
-    div()
-        .flex()
-        .gap(px(6.))
-        .px(px(8.))
-        .py(px(4.))
-        .rounded(px(6.))
-        .bg(theme.hover)
-        .text_size(px(12.))
-        .child(div().text_color(theme.text_muted).child(label.to_owned()))
-        .child(div().font_family(MONO).text_size(px(11.5)).child(tokens_text(value)))
 }
 
 fn code_box(text: &str, theme: &Theme) -> Div {
@@ -5198,7 +5834,7 @@ fn code_highlights(text: &str, spans: &[(std::ops::Range<usize>, highlight::Kind
 }
 
 /// A whole block of code coloured line by line, as one text.
-fn code_block_text(language: &str, text: &str, theme: &Theme, selected: Option<std::ops::Range<usize>>) -> StyledText {
+fn code_block_text(language: &str, text: &str, theme: &Theme, selected: Option<std::ops::Range<usize>>, find: Option<FindHighlight>) -> StyledText {
     let mut spans = Vec::new();
     if let Some(lang) = highlight::lang_for(language) {
         let mut highlighter = highlight::Highlighter::new(lang);
@@ -5211,6 +5847,7 @@ fn code_block_text(language: &str, text: &str, theme: &Theme, selected: Option<s
         }
     }
     let highlights = selection::with_selection(text, code_highlights(text, &spans, theme), selected, text_selection(theme));
+    let highlights = with_find(text, highlights, find);
     StyledText::new(text.to_owned()).with_highlights(highlights)
 }
 
@@ -5244,7 +5881,7 @@ fn block_pieces(block: &MdBlock, bi: usize) -> Vec<(usize, &str, &'static str)> 
     }
 }
 
-fn rich_text(rich: &Rich, theme: &Theme, selected: Option<std::ops::Range<usize>>) -> StyledText {
+fn rich_text(rich: &Rich, theme: &Theme, selected: Option<std::ops::Range<usize>>, find: Option<FindHighlight>) -> StyledText {
     let style_of = |kind: &Inline| -> HighlightStyle {
         match kind {
             Inline::Bold => HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
@@ -5278,7 +5915,35 @@ fn rich_text(rich: &Rich, theme: &Theme, selected: Option<std::ops::Range<usize>
         })
         .collect();
     let highlights = selection::with_selection(&rich.text, highlights, selected, text_selection(theme));
+    let highlights = with_find(&rich.text, highlights, find);
     StyledText::new(rich.text.clone()).with_highlights(highlights)
+}
+
+/// Where the find bar's query sits in a text drawn in the conversation, and the colour
+/// of its matches there.
+#[derive(Clone, Copy)]
+struct FindHighlight<'a> {
+    query: &'a str,
+    background: Hsla,
+}
+
+/// The styles of a text with the find bar's matches painted over them, with the shown
+/// match stronger than the others.
+fn with_find(
+    text: &str,
+    highlights: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    find: Option<FindHighlight>,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let Some(find) = find else { return highlights };
+    let matches = find_bar::find_match_ranges(text, find.query)
+        .into_iter()
+        .map(|range| (range, HighlightStyle { background_color: Some(find.background), ..Default::default() }));
+    selection::with_overlays(text, highlights, matches)
+}
+
+/// A plain text of the conversation with the find bar's matches painted on it.
+fn text_with_find(text: &str, find: Option<FindHighlight>) -> StyledText {
+    StyledText::new(text.to_owned()).with_highlights(with_find(text, Vec::new(), find))
 }
 
 impl Shell {
@@ -5305,6 +5970,128 @@ impl Shell {
     fn copy_block(&mut self, id: usize, text: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         self.copied = Some((id, std::time::Instant::now()));
+        self.repaint_after(std::time::Duration::from_millis(1600), cx);
+        cx.notify();
+    }
+
+    /// A command row of the right pane, live or completed: a click opens its whole command
+    /// line and, once it ended, a preview of what it wrote.
+    pub(super) fn command_row(&self, task: &TaskRun, live: bool, trailing: Option<AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let color = match task.status {
+            TaskStatus::Running => theme.accent,
+            TaskStatus::Done => theme.success,
+            TaskStatus::Failed => theme.error,
+        };
+        let key = command_key(live, &task.id);
+        let expanded = self.open_commands.contains(&key);
+        let click_key = key.clone();
+        let detail_key = key.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("command-row-{key}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(22.))
+                    .text_size(px(12.))
+                    .px(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_command(click_key.clone(), cx)))
+                    .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                    .child(div().flex_none().text_color(theme.text_muted).child("$"))
+                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(11.5)).child(task.title.clone()))
+                    .children(trailing),
+            )
+            .when(expanded, |this| this.child(self.command_detail(task, &detail_key, theme, cx)))
+            .into_any_element()
+    }
+
+    /// What a command row opens: the whole command line, a copy button, and a preview of
+    /// the output, tinted with the error colour when the command failed.
+    fn command_detail(&self, task: &TaskRun, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let failed = task.status == TaskStatus::Failed;
+        let command = task.command.as_deref().unwrap_or(task.title.as_str());
+        let copied = self.copied_command.as_ref().is_some_and(|(shown, at)| shown == key && at.elapsed().as_millis() < 1500);
+        let copy_key = key.to_owned();
+        let copy_text = command.to_owned();
+        let mut detail = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .ml(px(16.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .bg(theme.main_bg)
+            .border_1()
+            .border_color(if failed { theme.error.opacity(0.5) } else { theme.border })
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(MONO)
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .whitespace_normal()
+                            .text_color(theme.text)
+                            .child(command.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("command-copy-{key}")))
+                            .flex_none()
+                            .h(px(20.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .text_size(px(11.))
+                            .text_color(if copied { theme.accent } else { theme.text_secondary })
+                            .hover(|style| style.bg(theme.hover).text_color(theme.text))
+                            .child(if copied { t("code.copied") } else { t("code.copy") })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.copy_command(copy_key.clone(), &copy_text, cx))),
+                    ),
+            );
+        if let Some(output) = task.output.as_deref().map(str::trim).filter(|output| !output.is_empty()) {
+            detail = detail.child(
+                div()
+                    .id(SharedString::from(format!("command-output-{key}")))
+                    .max_h(px(170.))
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .pt(px(5.))
+                    .font_family(MONO)
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .whitespace_normal()
+                    .text_color(if failed { theme.error } else { theme.text_muted })
+                    .child(command_output_preview(output)),
+            );
+        }
+        detail.into_any_element()
+    }
+
+    /// Opens or closes what a command row shows.
+    fn toggle_command(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.open_commands.remove(&key) {
+            self.open_commands.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Copies a command line, and marks its button for a moment.
+    fn copy_command(&mut self, key: String, text: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.copied_command = Some((key, std::time::Instant::now()));
         self.repaint_after(std::time::Duration::from_millis(1600), cx);
         cx.notify();
     }
@@ -5355,7 +6142,7 @@ impl Shell {
         }
     }
 
-    fn markdown_view(&self, blocks: &[MdBlock], base: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn markdown_view(&self, blocks: &[MdBlock], base: usize, find: Option<FindHighlight>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = *cx.global::<Theme>();
         let copied = self.copied.filter(|(_, at)| at.elapsed().as_millis() < 1500).map(|(id, _)| id);
         let buttons: Vec<Option<AnyElement>> = blocks
@@ -5401,7 +6188,7 @@ impl Shell {
         let selectable_rich = |this: &Self, key: usize, rich: &Rich, cx: &mut Context<Self>| {
             let range = this.selection.as_ref().and_then(|selection| selection.range_in((base, key), rich.text.len()));
             let links = rich.links.iter().filter(|(_, url)| crate::markdown::opens_in_browser(url)).cloned().collect();
-            this.selectable((base, key), rich_text(rich, &theme, range), links, rich.paths(), cx)
+            this.selectable((base, key), rich_text(rich, &theme, range, find), links, rich.paths(), cx)
         };
         // Each block's texts, drawn so they can be selected: one per cell for a table.
         let texts: Vec<Vec<AnyElement>> = blocks
@@ -5415,7 +6202,7 @@ impl Shell {
                     }
                     MdBlock::Code { language, text } => {
                         let range = self.selection.as_ref().and_then(|selection| selection.range_in((base, key), text.len()));
-                        vec![self.selectable((base, key), code_block_text(language, text, &theme, range), Vec::new(), Vec::new(), cx)]
+                        vec![self.selectable((base, key), code_block_text(language, text, &theme, range, find), Vec::new(), Vec::new(), cx)]
                     }
                     MdBlock::Rule => Vec::new(),
                     MdBlock::Table { rows, .. } => rows
@@ -5427,11 +6214,11 @@ impl Shell {
                 }
             })
             .collect();
-        markdown_blocks(blocks, &theme, buttons, texts)
+        markdown_blocks(blocks, &theme, buttons, texts, find)
     }
 }
 
-fn markdown_blocks(blocks: &[MdBlock], theme: &Theme, buttons: Vec<Option<AnyElement>>, texts: Vec<Vec<AnyElement>>) -> impl IntoElement + use<> {
+fn markdown_blocks(blocks: &[MdBlock], theme: &Theme, buttons: Vec<Option<AnyElement>>, texts: Vec<Vec<AnyElement>>, find: Option<FindHighlight>) -> impl IntoElement + use<> {
     let theme = *theme;
     let theme = &theme;
     let mut buttons = buttons.into_iter();
@@ -5440,10 +6227,10 @@ fn markdown_blocks(blocks: &[MdBlock], theme: &Theme, buttons: Vec<Option<AnyEle
         let button = buttons.next().flatten();
         let mut pieces = texts.next().unwrap_or_default();
         if let MdBlock::Table { aligns, rows } = block {
-            return markdown_table(aligns, rows, pieces, theme);
+            return markdown_table(aligns, rows, pieces, theme, find);
         }
         let custom = (!pieces.is_empty()).then(|| pieces.remove(0));
-        let rich_of = |custom: Option<AnyElement>, rich: &Rich| custom.unwrap_or_else(|| rich_text(rich, theme, None).into_any_element());
+        let rich_of = |custom: Option<AnyElement>, rich: &Rich| custom.unwrap_or_else(|| rich_text(rich, theme, None, find).into_any_element());
         match block {
             MdBlock::Paragraph(rich) => div().child(rich_of(custom, rich)).into_any_element(),
             MdBlock::Heading(level, rich) => div()
@@ -5501,7 +6288,7 @@ fn markdown_blocks(blocks: &[MdBlock], theme: &Theme, buttons: Vec<Option<AnyEle
                         .text_size(px(12.5))
                         .line_height(px(19.))
                         .text_color(theme.code)
-                        .child(custom.unwrap_or_else(|| code_block_text(language, text, theme, None).into_any_element())),
+                        .child(custom.unwrap_or_else(|| code_block_text(language, text, theme, None, find).into_any_element())),
                 )
                 .into_any_element(),
             MdBlock::Rule => div().h(px(1.)).bg(theme.border).my(px(4.)).into_any_element(),
@@ -5531,7 +6318,7 @@ fn table_columns(rows: &[Vec<Rich>]) -> Vec<(f32, f32)> {
 /// A table of an answer: a head row on a tinted band, lines between rows, columns that
 /// line up across rows and wrap their text. `cells` are the drawn texts of its cells in
 /// reading order; a cell without one is drawn plain.
-fn markdown_table(aligns: &[crate::markdown::Align], rows: &[Vec<Rich>], cells: Vec<AnyElement>, theme: &Theme) -> AnyElement {
+fn markdown_table(aligns: &[crate::markdown::Align], rows: &[Vec<Rich>], cells: Vec<AnyElement>, theme: &Theme, find: Option<FindHighlight>) -> AnyElement {
     use crate::markdown::Align;
     let columns = table_columns(rows);
     let mut cells = cells.into_iter();
@@ -5546,7 +6333,7 @@ fn markdown_table(aligns: &[crate::markdown::Align], rows: &[Vec<Rich>], cells: 
                 .enumerate()
                 .map(|(c, (weight, least))| {
                     let text = match row.get(c) {
-                        Some(cell) => cells.next().unwrap_or_else(|| rich_text(cell, theme, None).into_any_element()),
+                        Some(cell) => cells.next().unwrap_or_else(|| rich_text(cell, theme, None, find).into_any_element()),
                         None => div().into_any_element(),
                     };
                     let cell = div()
@@ -5804,6 +6591,37 @@ mod tail_tests {
 }
 
 #[cfg(test)]
+mod command_tests {
+    /// The detail under a command row previews a screenful of its output, not a whole log.
+    #[test]
+    fn a_command_output_preview_stops_after_a_screenful() {
+        let output = (1..=40).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let preview = super::command_output_preview(&output);
+        assert_eq!(preview.lines().count(), super::OUTPUT_PREVIEW_LINES + 1);
+        assert!(preview.ends_with("\n…"));
+        assert!(preview.starts_with("line 1\nline 2"));
+        assert!(!preview.contains("line 13"), "the lines after the screenful stay out");
+    }
+
+    /// A single very long line is cut at a character, never inside one.
+    #[test]
+    fn a_command_output_preview_cuts_a_long_line_at_a_character() {
+        let output = "я".repeat(super::OUTPUT_PREVIEW_CHARS);
+        let preview = super::command_output_preview(&output);
+        let body = preview.strip_suffix("\n…").unwrap();
+        assert_eq!(body.chars().count() * "я".len(), body.len(), "the cut is on a character");
+        assert!(body.len() <= super::OUTPUT_PREVIEW_CHARS);
+    }
+
+    /// A short output is shown as it is.
+    #[test]
+    fn a_short_command_output_is_shown_whole() {
+        assert_eq!(super::command_output_preview("ok\n"), "ok");
+        assert_eq!(super::command_output_preview("a\nb"), "a\nb");
+    }
+}
+
+#[cfg(test)]
 mod pinned_tests {
     /// A turn begun in a session the user had left is found in a history read mid-turn: the
     /// live items start after its own prompt, so the prompt and answer are not shown twice.
@@ -6009,5 +6827,195 @@ Chrome is there.")], ..Transcript::default() };
     fn the_projects_folder_comes_from_a_session_file() {
         assert_eq!(super::claude_projects_root("/home/u/.claude/projects/-w/s.jsonl").as_deref(), Some("/home/u/.claude/projects"));
         assert_eq!(super::claude_projects_root("/srv/other/s.jsonl"), None);
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::{SESSION_HISTORY, SessionHistory, step_prompt_index};
+    use model::{EnvId, HarnessKind, SessionKey};
+
+    fn key(id: &str) -> SessionKey {
+        SessionKey { env: EnvId::local(), harness: HarnessKind::Claude, id: id.into() }
+    }
+
+    /// A step up takes the prompt at or above the top of the view; a step down the one
+    /// below it; with none in that direction the helper says so and the caller stays put.
+    #[test]
+    fn prompts_are_walked_in_both_directions() {
+        let prompts = [0, 4, 9, 15];
+        assert_eq!(step_prompt_index(&prompts, 9, -1), Some(4), "the prompt above the one at the top");
+        assert_eq!(step_prompt_index(&prompts, 10, -1), Some(9), "the prompt the view starts inside of");
+        assert_eq!(step_prompt_index(&prompts, 9, 1), Some(15), "the prompt after the one at the top");
+        assert_eq!(step_prompt_index(&prompts, 5, 1), Some(9));
+        assert_eq!(step_prompt_index(&prompts, 0, -1), None, "nothing before the first");
+        assert_eq!(step_prompt_index(&prompts, 15, 1), None, "nothing after the last");
+        assert_eq!(step_prompt_index(&prompts, 7, 0), None, "no step goes nowhere");
+        assert_eq!(step_prompt_index(&[], 3, 1), None);
+    }
+
+    #[test]
+    fn the_history_walks_back_and_forward() {
+        let mut history = SessionHistory::default();
+        for id in ["a", "b", "c"] {
+            history.visit(key(id));
+        }
+        assert_eq!(history.go_back(), Some(key("b")));
+        assert_eq!(history.go_back(), Some(key("a")));
+        assert_eq!(history.go_back(), None, "the oldest place is the end");
+        assert_eq!(history.go_forward(), Some(key("b")));
+        assert_eq!(history.go_forward(), Some(key("c")));
+        assert_eq!(history.go_forward(), None);
+        assert_eq!(history.go_forward(), None, "still the newest place");
+    }
+
+    #[test]
+    fn a_new_visit_gives_up_the_forward_places() {
+        let mut history = SessionHistory::default();
+        history.visit(key("a"));
+        history.visit(key("b"));
+        assert_eq!(history.go_back(), Some(key("a")));
+        history.visit(key("c"));
+        assert_eq!(history.go_forward(), None, "b was left behind");
+        assert_eq!(history.go_back(), Some(key("a")));
+        assert_eq!(history.go_forward(), Some(key("c")));
+    }
+
+    #[test]
+    fn a_session_opened_twice_is_one_place() {
+        let mut history = SessionHistory::default();
+        history.visit(key("a"));
+        history.visit(key("a"));
+        history.visit(key("b"));
+        history.visit(key("b"));
+        assert_eq!(history.go_back(), Some(key("a")));
+        assert_eq!(history.go_back(), None, "two visits of a are one place");
+    }
+
+    #[test]
+    fn the_recent_sessions_toggle() {
+        let mut history = SessionHistory::default();
+        history.visit(key("a"));
+        assert_eq!(history.previous(Some(&key("a"))), None, "one session has no other");
+        history.visit(key("b"));
+        assert_eq!(history.previous(Some(&key("b"))), Some(key("a")), "the last session before this one");
+        assert_eq!(history.previous(Some(&key("a"))), Some(key("b")), "pressed again, it toggles back");
+        assert_eq!(history.previous(None), Some(key("b")), "without a current session comes the latest one");
+        assert_eq!(history.previous(Some(&key("x"))), Some(key("b")), "a session nobody visited is not current");
+    }
+
+    #[test]
+    fn the_history_keeps_the_last_fifty_places() {
+        let mut history = SessionHistory::default();
+        for i in 0..SESSION_HISTORY + 10 {
+            history.visit(key(&i.to_string()));
+        }
+        assert_eq!(history.previous(None), Some(key(&(SESSION_HISTORY + 9).to_string())), "the recent list is capped too");
+        for _ in 1..SESSION_HISTORY {
+            assert!(history.go_back().is_some(), "a place of the last fifty");
+        }
+        assert_eq!(history.go_back(), None, "the fifty-first is gone");
+        assert_eq!(history.previous(None), Some(key("10")), "a place walked back to is the most recent");
+    }
+}
+
+#[cfg(test)]
+mod unread_tests {
+    use super::{RowStatus, mark_read, mark_unread, unread_after};
+    use model::{EnvId, HarnessKind, SessionKey};
+
+    fn key(id: &str) -> SessionKey {
+        SessionKey { env: EnvId::local(), harness: HarnessKind::Claude, id: id.into() }
+    }
+
+    /// A session that stopped working waits for the user: with another session on screen it
+    /// becomes unread, while the one on screen is read.
+    #[test]
+    fn a_finished_background_answer_becomes_unread() {
+        assert!(unread_after(Some(Some(RowStatus::Working)), Some(RowStatus::YourTurn), false));
+        assert!(unread_after(Some(Some(RowStatus::Working)), Some(RowStatus::Waiting), false));
+        assert!(!unread_after(Some(Some(RowStatus::Working)), Some(RowStatus::YourTurn), true));
+        assert!(!unread_after(Some(Some(RowStatus::Working)), Some(RowStatus::Waiting), true));
+        assert!(!unread_after(Some(Some(RowStatus::Working)), Some(RowStatus::Working), false));
+        assert!(!unread_after(Some(Some(RowStatus::YourTurn)), Some(RowStatus::Working), false));
+    }
+
+    /// The first look at a session, at the start or when it is watched anew, is no
+    /// transition: nothing is unread.
+    #[test]
+    fn the_first_look_marks_nothing() {
+        assert!(!unread_after(None, Some(RowStatus::YourTurn), false));
+        assert!(!unread_after(None, Some(RowStatus::Waiting), false));
+    }
+
+    /// A live turn that ends while another session is on screen leaves its answer unread;
+    /// opening that session clears the mark.
+    #[test]
+    fn a_turn_finished_elsewhere_is_unread_until_opened() {
+        use std::collections::HashSet;
+        let mut unread = HashSet::new();
+        let (a, b) = (key("a"), key("b"));
+        mark_unread(&mut unread, &b, Some(&a));
+        assert!(unread.contains(&b), "the background session answered");
+        assert!(!unread.contains(&a), "the session on screen is read");
+        mark_unread(&mut unread, &a, Some(&a));
+        assert!(!unread.contains(&a), "answering on screen changes nothing");
+        mark_read(&mut unread, &b);
+        assert!(!unread.contains(&b), "opening it clears the mark");
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::{MIN_TOKEN_SLICE, TokenBucket, cache_hit_percent, share_text, token_slices, token_total};
+    use model::Usage;
+
+    fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> Usage {
+        Usage { input, output, cache_read, cache_write, cache_write_long: 0 }
+    }
+
+    /// A count of a few thousand beside millions still gets a visible sliver of the bar, and
+    /// the segments together fill it exactly.
+    #[test]
+    fn every_nonzero_bucket_keeps_a_visible_slice() {
+        let slices = token_slices(&usage(1_200, 26_000, 4_430_000, 0));
+        let total = token_total(&usage(1_200, 26_000, 4_430_000, 0));
+        assert_eq!(total, 4_457_200);
+        let bar = |bucket: TokenBucket| slices.iter().find(|slice| slice.bucket == bucket).unwrap().bar;
+        assert!(bar(TokenBucket::Output) >= MIN_TOKEN_SLICE - 1e-6, "26k beside 4.43M is not lost");
+        assert!(bar(TokenBucket::Input) >= MIN_TOKEN_SLICE - 1e-6);
+        assert_eq!(bar(TokenBucket::CacheWrite), 0.0, "an empty bucket takes no width");
+        let sum: f32 = slices.iter().map(|slice| slice.bar).sum();
+        assert!((sum - 1.0).abs() < 1e-4, "the segments fill the bar: {sum}");
+        let share = |bucket: TokenBucket| slices.iter().find(|slice| slice.bucket == bucket).unwrap().share;
+        assert!((share(TokenBucket::Output) - 26_000.0 / total as f32).abs() < 1e-5, "the table keeps the true share");
+    }
+
+    /// No tokens yet: no segments, no cache badge, and no division by zero.
+    #[test]
+    fn no_tokens_makes_an_empty_bar() {
+        let slices = token_slices(&Usage::default());
+        assert_eq!(token_total(&Usage::default()), 0);
+        assert!(slices.iter().all(|slice| slice.bar == 0.0 && slice.share == 0.0));
+        assert_eq!(cache_hit_percent(&Usage::default()), None);
+    }
+
+    /// The hit rate is of the prompt alone: what the model wrote back is not part of it.
+    #[test]
+    fn the_cache_hit_rate_counts_the_prompt_only() {
+        assert_eq!(cache_hit_percent(&usage(10, 1_000, 90, 10)), Some(82), "90 of 110 prompt tokens");
+        assert_eq!(cache_hit_percent(&usage(100, 0, 1, 0)), Some(1));
+        assert_eq!(cache_hit_percent(&usage(100, 0, 0, 30)), None, "a write is no hit");
+        assert_eq!(cache_hit_percent(&usage(0, 50, 0, 0)), None, "there is no prompt at all");
+    }
+
+    /// The percentage column stays short whatever the share.
+    #[test]
+    fn the_share_text_fits_the_narrow_column() {
+        assert_eq!(share_text(0.0), "0%");
+        assert_eq!(share_text(0.917), "92%");
+        assert_eq!(share_text(0.004), "0.4%");
+        assert_eq!(share_text(0.0001), "<0.1%");
+        assert_eq!(share_text(1.0), "100%");
     }
 }

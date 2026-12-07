@@ -2,21 +2,132 @@
 //! with the "+" button), commands after `/`, files of the session after `@`, and the
 //! picture viewer.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use envs::SharedEnv;
-use model::{EnvId, HarnessKind};
+use model::{EnvId, HarnessKind, SessionKey};
 use ui_kit::prelude::*;
 use ui_kit::*;
 
-use super::{Shell, now_ms};
+use super::{Shell, now_ms, templates};
 use crate::i18n::t;
 
 /// Pictures larger than this go as files, not inline.
 const MAX_PICTURE_BYTES: u64 = 20 << 20;
 /// Suggestions shown at once.
 const SHOWN: usize = 8;
+
+/// The text typed in the composer of each session the user left, waiting for their return.
+/// A session already open is not stored: refreshing it keeps the text as it is.
+#[derive(Default)]
+pub(super) struct ComposerDrafts {
+    texts: HashMap<SessionKey, String>,
+}
+
+impl ComposerDrafts {
+    /// Keeps `text` for `slot`. An empty composer leaves no draft, so a stale one goes.
+    pub(super) fn keep(&mut self, slot: SessionKey, text: &str) {
+        if text.is_empty() {
+            self.texts.remove(&slot);
+        } else {
+            self.texts.insert(slot, text.to_owned());
+        }
+    }
+
+    /// Takes the draft of `slot`: the user is back in that session.
+    pub(super) fn take(&mut self, slot: &SessionKey) -> Option<String> {
+        self.texts.remove(slot)
+    }
+
+    /// The draft of `slot`, if any.
+    pub(super) fn get(&self, slot: &SessionKey) -> Option<&str> {
+        self.texts.get(slot).map(String::as_str)
+    }
+
+    /// Forgets the draft of `slot`: its prompt went to the harness.
+    pub(super) fn forget(&mut self, slot: &SessionKey) {
+        self.texts.remove(slot);
+    }
+}
+
+/// How many prompts the composer remembers for Up and Down.
+const PROMPTS_REMEMBERED: usize = 100;
+
+/// The prompts sent from the composer, for Up and Down to walk, and where in them the
+/// composer is while the user browses them.
+#[derive(Default)]
+pub(super) struct PromptHistory {
+    entries: Vec<String>,
+    /// The index of the entry the composer shows; `None` while the user is not browsing.
+    index: Option<usize>,
+    /// What the composer held before the first Up, put back after the newest entry.
+    stashed: String,
+}
+
+impl PromptHistory {
+    /// Adds a prompt sent by the user. Empty prompts and a repeat of the last one are left
+    /// out; only the newest [`PROMPTS_REMEMBERED`] stay.
+    pub(super) fn record(&mut self, prompt: &str) {
+        let prompt = prompt.trim();
+        if !prompt.is_empty() && !self.entries.last().is_some_and(|last| last == prompt) {
+            self.entries.push(prompt.to_owned());
+            if self.entries.len() > PROMPTS_REMEMBERED {
+                self.entries.remove(0);
+            }
+        }
+        self.stop_browsing();
+    }
+
+    /// The older prompt to show, or `None` when there is none to walk to.
+    pub(super) fn up(&mut self, typed: &str) -> Option<String> {
+        let newest = self.entries.len().checked_sub(1)?;
+        let index = match self.index {
+            Some(index) => index.saturating_sub(1),
+            None => {
+                self.stashed = typed.to_owned();
+                newest
+            }
+        };
+        self.index = Some(index);
+        self.entries.get(index).cloned()
+    }
+
+    /// The newer prompt to show; past the newest, the text the user was typing.
+    pub(super) fn down(&mut self) -> Option<String> {
+        let index = self.index?;
+        if let Some(newer) = index.checked_add(1).filter(|newer| *newer < self.entries.len()) {
+            self.index = Some(newer);
+            return self.entries.get(newer).cloned();
+        }
+        let typed = std::mem::take(&mut self.stashed);
+        self.index = None;
+        Some(typed)
+    }
+
+    /// Whether the composer shows an older prompt rather than what the user typed.
+    pub(super) fn browsing(&self) -> bool {
+        self.index.is_some()
+    }
+
+    /// The user typed, pasted or deleted: the composer is theirs again, and the prompt they
+    /// were typing before is not to come back.
+    pub(super) fn edited(&mut self) {
+        self.stop_browsing();
+    }
+
+    /// Another session is open: browsing starts over from the newest prompt, and the prompts
+    /// sent before are kept for the next Up.
+    pub(super) fn reset(&mut self) {
+        self.stop_browsing();
+    }
+
+    fn stop_browsing(&mut self) {
+        self.index = None;
+        self.stashed.clear();
+    }
+}
 
 /// A file waiting to go with the next prompt.
 #[derive(Clone)]
@@ -135,6 +246,22 @@ fn completion_range(text: &str, caret: usize, start: usize) -> Option<std::ops::
     let before = text.get(..caret)?;
     let command = start == 0 && before.strip_prefix('/').is_some_and(|query| !query.contains(char::is_whitespace));
     (command || mention_start(before) == Some(start)).then_some(start..caret)
+}
+
+/// The composer's text and caret once `insert` takes the place of `range`: the caret goes
+/// after the new text, so the user can keep typing where the insertion ended.
+pub(super) fn insert_at(text: &str, range: std::ops::Range<usize>, insert: &str) -> Option<(String, usize)> {
+    if range.start > range.end
+        || range.end > text.len()
+        || !text.is_char_boundary(range.start)
+        || !text.is_char_boundary(range.end)
+    {
+        return None;
+    }
+    let caret = range.start + insert.len();
+    let mut line = text.to_owned();
+    line.replace_range(range, insert);
+    Some((line, caret))
 }
 
 /// How well a path answers a query: lower is better; `None` when it does not.
@@ -432,6 +559,13 @@ impl Shell {
                     choice: Choice::Run(command),
                 })
                 .collect();
+            // The user's own prompts come next: picking one inserts its body for editing,
+            // not sends it.
+            items.extend(templates::matching(&self.templates, &query).into_iter().map(|template| Suggestion {
+                label: format!("/{}", template.name),
+                detail: templates::preview(&template.body),
+                choice: Choice::Insert(template.body.clone()),
+            }));
             if harness == HarnessKind::Claude {
                 self.ensure_index(true, cx);
                 if let Some(commands) = &self.folder_index.commands {
@@ -505,16 +639,20 @@ impl Shell {
             cx.notify();
             return;
         };
+        self.prompt_history.edited();
         match item.choice.clone() {
             Choice::Run(command) => {
                 self.composer = TextField::from_text("");
                 self.run_command(command, window, cx);
             }
-            Choice::Insert(text) => {
-                let mut line = self.composer.text.clone();
-                line.replace_range(range.clone(), &text);
+            Choice::Insert(insert) => {
+                let Some((line, caret)) = insert_at(&self.composer.text, range.clone(), &insert) else {
+                    self.update_completion(cx);
+                    cx.notify();
+                    return;
+                };
                 self.composer = TextField::from_text(line);
-                self.composer.set_caret(range.start + text.len());
+                self.composer.set_caret(caret);
             }
         }
         cx.notify();
@@ -725,7 +863,94 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the GPUI prelude brings its own `test` attribute.
-    use super::{Command, completion_range, file_score, fit, mention_start};
+    use model::{EnvId, HarnessKind, SessionKey};
+
+    use super::{Command, ComposerDrafts, PromptHistory, completion_range, file_score, fit, insert_at, mention_start};
+
+    fn key(id: &str) -> SessionKey {
+        SessionKey { env: EnvId::local(), harness: HarnessKind::Claude, id: id.into() }
+    }
+
+    #[test]
+    fn draft_text_waits_for_its_session() {
+        let mut drafts = ComposerDrafts::default();
+        drafts.keep(key("a"), "half a prompt");
+        drafts.keep(key("b"), "");
+        assert_eq!(drafts.get(&key("a")), Some("half a prompt"));
+        assert_eq!(drafts.get(&key("b")), None, "an empty composer leaves no draft");
+        assert_eq!(drafts.take(&key("a")).as_deref(), Some("half a prompt"));
+        assert_eq!(drafts.get(&key("a")), None, "a returned draft is taken once");
+    }
+
+    #[test]
+    fn a_cleared_composer_removes_its_old_draft() {
+        let mut drafts = ComposerDrafts::default();
+        drafts.keep(key("a"), "typed before");
+        drafts.keep(key("a"), "");
+        assert_eq!(drafts.get(&key("a")), None);
+        drafts.keep(key("a"), "sent");
+        drafts.forget(&key("a"));
+        assert_eq!(drafts.get(&key("a")), None, "a sent prompt leaves no draft");
+    }
+
+    #[test]
+    fn prompt_history_walks_back_and_forth() {
+        let mut history = PromptHistory::default();
+        for prompt in ["first", "second", "third"] {
+            history.record(prompt);
+        }
+        assert!(!history.browsing());
+        assert_eq!(history.up("unsent").as_deref(), Some("third"));
+        assert!(history.browsing());
+        assert_eq!(history.up("").as_deref(), Some("second"));
+        assert_eq!(history.up("").as_deref(), Some("first"));
+        assert_eq!(history.up("").as_deref(), Some("first"), "the oldest clamps");
+        assert_eq!(history.down().as_deref(), Some("second"));
+        assert_eq!(history.down().as_deref(), Some("third"));
+        assert_eq!(history.down().as_deref(), Some("unsent"), "past the newest is the stash");
+        assert!(!history.browsing());
+    }
+
+    #[test]
+    fn prompt_history_skips_empty_prompts_and_repeats() {
+        let mut history = PromptHistory::default();
+        history.record("  ");
+        history.record(" same ");
+        history.record("same");
+        history.record("next");
+        assert_eq!(history.up("").as_deref(), Some("next"));
+        assert_eq!(history.up("").as_deref(), Some("same"));
+        assert_eq!(history.up("").as_deref(), Some("same"), "nothing older");
+    }
+
+    #[test]
+    fn an_edit_or_a_new_session_leaves_browsing_but_keeps_the_prompts() {
+        let mut history = PromptHistory::default();
+        history.record("older");
+        history.record("newer");
+        assert_eq!(history.up("draft").as_deref(), Some("newer"));
+        history.edited();
+        assert!(!history.browsing());
+        assert_eq!(history.up("draft").as_deref(), Some("newer"), "the prompts are kept");
+        history.reset();
+        assert!(!history.browsing());
+        assert_eq!(history.up("").as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn prompt_history_keeps_only_the_newest_hundred() {
+        let mut history = PromptHistory::default();
+        for ix in 0..120 {
+            history.record(&format!("prompt {ix}"));
+        }
+        assert_eq!(history.up("").as_deref(), Some("prompt 119"));
+        let mut oldest = None;
+        for _ in 0..100 {
+            oldest = history.up("");
+        }
+        assert_eq!(oldest.as_deref(), Some("prompt 20"), "the first twenty fell off");
+        assert_eq!(history.up("").as_deref(), Some("prompt 20"), "the oldest clamps");
+    }
 
     #[test]
     fn mentions_start_a_word() {
@@ -747,6 +972,14 @@ mod tests {
         assert_eq!(completion_range("ab", 9, 0), None, "the text got shorter");
         assert_eq!(completion_range("/mod", 4, 0), Some(0..4));
         assert_eq!(completion_range("/model and", 10, 0), None);
+    }
+
+    #[test]
+    fn an_insertion_replaces_its_range_and_leaves_the_caret_after_it() {
+        assert_eq!(insert_at("/rev please", 0..4, "Review it"), Some(("Review it please".to_owned(), 9)));
+        assert_eq!(insert_at("@src/ma rest", 0..7, "@src/main.rs "), Some(("@src/main.rs  rest".to_owned(), 13)));
+        assert_eq!(insert_at("@ä", 1..2, "x"), None, "not on a character's edge");
+        assert_eq!(insert_at("ab", 2..1, "x"), None, "the end before the start");
     }
 
     #[test]

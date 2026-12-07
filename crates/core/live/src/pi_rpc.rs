@@ -295,7 +295,7 @@ mod tests {
         drop(sender);
         let mut session = None;
         let mut last = None;
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             match event {
                 LiveEvent::Session(id) => session = Some(id),
                 LiveEvent::Update(turn) => last = Some(turn),
@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(error, None);
         drop(sender);
         let mut last = None;
-        while let Ok(Some(event)) = events.try_next() {
+        while let Ok(event) = events.try_recv() {
             if let LiveEvent::Update(turn) = event {
                 last = Some(turn);
             }

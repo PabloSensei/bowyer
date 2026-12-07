@@ -200,9 +200,9 @@ fn skill_front(text: &str) -> Option<(String, String)> {
     Some((name, value("description").unwrap_or_default()))
 }
 
-/// The skills in the folders of `dir`, each with a `SKILL.md`; `off` tells the ones turned
-/// off by name.
-fn skills_in(env: &dyn Environment, dir: &str, scope: &'static str, off: &dyn Fn(&str) -> bool, out: &mut Vec<Extension>) {
+/// The skills in the folders of `dir`, each with a `SKILL.md`; `toggleable` is whether the
+/// window may switch them, and `off` tells the ones turned off by name.
+fn skills_in(env: &dyn Environment, dir: &str, scope: &'static str, toggleable: bool, off: &dyn Fn(&str) -> bool, out: &mut Vec<Extension>) {
     let Ok(entries) = env.read_dir(dir) else { return };
     let mut found: Vec<Extension> = entries
         .iter()
@@ -212,7 +212,7 @@ fn skills_in(env: &dyn Environment, dir: &str, scope: &'static str, off: &dyn Fn
             let folder = entry.path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
             let (name, description) = skill_front(&String::from_utf8_lossy(&bytes)).unwrap_or((folder, String::new()));
             let enabled = !off(&name);
-            Some(Extension { kind: ExtensionKind::Skill, name, scope, enabled, detail: description, toggleable: env.id().is_local() })
+            Some(Extension { kind: ExtensionKind::Skill, name, scope, enabled, detail: description, toggleable })
         })
         .collect();
     found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -264,9 +264,9 @@ pub fn list(env: &dyn Environment, harness: &HarnessKind, cwd: Option<&str>) -> 
             .filter_map(|layer| overrides(layer.as_ref()))
             .collect();
             let off = |name: &str| layers.iter().find_map(|layer| layer.get(name).and_then(Value::as_str)) == Some("off");
-            skills_in(env, &env.join(&claude, "skills"), "user", &off, &mut out);
+            skills_in(env, &env.join(&claude, "skills"), "user", env.id().is_local(), &off, &mut out);
             if let Some(cwd) = cwd {
-                skills_in(env, &env.join(&env.join(cwd, ".claude"), "skills"), "project", &off, &mut out);
+                skills_in(env, &env.join(&env.join(cwd, ".claude"), "skills"), "project", env.id().is_local(), &off, &mut out);
             }
         }
         HarnessKind::Codex => {
@@ -289,6 +289,40 @@ pub fn list(env: &dyn Environment, harness: &HarnessKind, cwd: Option<&str>) -> 
                         detail: String::new(),
                         toggleable: false,
                     });
+                }
+            }
+        }
+        HarnessKind::Antigravity => {
+            let gemini = env.join(&home, ".gemini");
+            // MCP servers: the app's and the CLI's own files, the first name winning, then
+            // the project's. Antigravity has no list of servers it turns off.
+            for dir in ["antigravity", "antigravity-cli"] {
+                let file = read_json(env, &env.join(&env.join(&gemini, dir), "mcp_config.json"));
+                let mut found = Vec::new();
+                servers_of(file.as_ref().and_then(|f| f.get("mcpServers")), "user", &[], &mut found);
+                for server in found {
+                    let known = out.iter().any(|extension| {
+                        extension.kind == ExtensionKind::Mcp && extension.scope == "user" && extension.name == server.name
+                    });
+                    if !known {
+                        out.push(server);
+                    }
+                }
+            }
+            if let Some(cwd) = cwd {
+                let file = read_json(env, &env.join(&env.join(cwd, ".gemini"), "mcp_config.json"));
+                servers_of(file.as_ref().and_then(|f| f.get("mcpServers")), "project", &[], &mut out);
+            }
+            // Skills: the shared ones of `~/.gemini`, the CLI's own and its built-in ones,
+            // then the project's. None is switched off by a list, and a switch is Claude's
+            // alone, so these are read only.
+            let never = |_: &str| false;
+            for dir in ["skills", "antigravity-cli/skills", "antigravity-cli/builtin/skills"] {
+                skills_in(env, &env.join(&gemini, dir), "user", false, &never, &mut out);
+            }
+            if let Some(cwd) = cwd {
+                for dir in [".gemini/skills", ".agents/skills"] {
+                    skills_in(env, &env.join(cwd, dir), "project", false, &never, &mut out);
                 }
             }
         }
@@ -803,6 +837,63 @@ mod tests {
         for scope in ["user", "project", "local"] {
             assert_ne!(crate::i18n::t(super::scope_key(scope).unwrap()), "?", "{scope}");
         }
+    }
+
+    /// Antigravity's servers come from its app and CLI config files, the first of a name
+    /// winning, and the project's own; its skills from the shared, CLI, built-in and project
+    /// folders. A switch of a skill is Claude's alone, so these are read only.
+    #[test]
+    fn antigravity_lists_its_servers_and_skills() {
+        let root = std::env::temp_dir().join(format!("bowyer-antigravity-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, project) = (root.join("home"), root.join("project"));
+        let write = |path: &std::path::Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let skill = |name: &str| format!("---\nname: {name}\ndescription: What {name} does.\n---\n# {name}\n");
+        let gemini = home.join(".gemini");
+        write(&gemini.join("antigravity/mcp_config.json"), r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","docs"]},"shared":{"url":"http://app"}}}"#);
+        // The CLI's copy of `shared` does not replace the app's.
+        write(&gemini.join("antigravity-cli/mcp_config.json"), r#"{"mcpServers":{"shared":{"url":"http://cli"},"cli":{"command":"node","args":["cli.js"]}}}"#);
+        write(&project.join(".gemini/mcp_config.json"), r#"{"mcpServers":{"proj":{"command":"runafter"}}}"#);
+        write(&gemini.join("skills/shop/SKILL.md"), &skill("shop"));
+        write(&gemini.join("antigravity-cli/skills/notes/SKILL.md"), &skill("notes"));
+        write(&gemini.join("antigravity-cli/builtin/skills/browse/SKILL.md"), &skill("browse"));
+        write(&project.join(".gemini/skills/local/SKILL.md"), &skill("local"));
+        write(&project.join(".agents/skills/agents/SKILL.md"), &skill("agents"));
+
+        let env = envs::LocalEnvironment::with_home(&home);
+        let listed = super::list(&env, &model::HarnessKind::Antigravity, Some(project.to_str().unwrap())).unwrap();
+        let servers: Vec<(&str, &str, &str)> = listed
+            .iter()
+            .filter(|e| e.kind == ExtensionKind::Mcp)
+            .map(|e| (e.scope, e.name.as_str(), e.detail.as_str()))
+            .collect();
+        assert_eq!(
+            servers,
+            [
+                ("user", "docs", "npx -y docs"),
+                ("user", "shared", "http://app"),
+                ("user", "cli", "node cli.js"),
+                ("project", "proj", "runafter"),
+            ]
+        );
+        let skills: Vec<(&str, &str, bool)> = listed
+            .iter()
+            .filter(|e| e.kind == ExtensionKind::Skill)
+            .map(|e| (e.scope, e.name.as_str(), e.toggleable))
+            .collect();
+        assert_eq!(
+            skills,
+            [("user", "shop", false), ("user", "notes", false), ("user", "browse", false), ("project", "local", false), ("project", "agents", false)]
+        );
+        let description = listed.iter().find(|e| e.name == "notes").unwrap();
+        assert_eq!(description.detail, "What notes does.");
+        for extension in &listed {
+            assert!(super::scope_key(extension.scope).is_some(), "{extension:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

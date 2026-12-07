@@ -209,6 +209,7 @@ impl Shell {
     /// Drops a deleted session from what the window shows; the open one closes.
     fn forget_session(&mut self, key: &SessionKey) {
         self.summaries.retain(|summary| summary.key != *key);
+        self.unread.remove(key);
         if self.open.as_ref().is_some_and(|open| open.summary.key == *key) {
             self.open = None;
         }

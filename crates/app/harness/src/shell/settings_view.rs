@@ -7,7 +7,7 @@ use model::HarnessKind;
 use ui_kit::prelude::*;
 use ui_kit::*;
 
-use super::{MONO, Shell, island, model_presets, switch};
+use super::{MONO, Shell, island, model_presets, switch, templates};
 use crate::extensions;
 use crate::i18n::{self, Lang, t};
 use crate::{launch, tray};
@@ -18,6 +18,7 @@ pub(super) enum SettingsPage {
     General,
     Appearance,
     Sessions,
+    Prompts,
     Harnesses,
     Hosts,
     Terminal,
@@ -28,10 +29,11 @@ pub(super) enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 10] = [
+    const ALL: [SettingsPage; 11] = [
         Self::General,
         Self::Appearance,
         Self::Sessions,
+        Self::Prompts,
         Self::Harnesses,
         Self::Hosts,
         Self::Terminal,
@@ -46,6 +48,7 @@ impl SettingsPage {
             Self::General => "settings.general",
             Self::Appearance => "settings.appearance",
             Self::Sessions => "settings.sessions",
+            Self::Prompts => "settings.prompts",
             Self::Harnesses => "settings.harnesses",
             Self::Hosts => "settings.hosts",
             Self::Terminal => "settings.terminal",
@@ -61,6 +64,7 @@ impl SettingsPage {
             Self::General => "general/settings",
             Self::Appearance => "general/editorAndPreview",
             Self::Sessions => "own/aiSessions",
+            Self::Prompts => "general/tag",
             Self::Harnesses => "toolwindows/run",
             Self::Hosts => "toolwindows/services",
             Self::Terminal => "toolwindows/terminal",
@@ -96,6 +100,62 @@ fn harness_program(harness: &HarnessKind) -> &'static str {
         HarnessKind::Pi => "pi",
         HarnessKind::Antigravity => "agy",
         _ => "dsh",
+    }
+}
+
+/// The field of the template form that has the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TemplateField {
+    Name,
+    Body,
+}
+
+impl TemplateField {
+    fn other(self) -> Self {
+        match self {
+            Self::Name => Self::Body,
+            Self::Body => Self::Name,
+        }
+    }
+}
+
+/// The form of the Prompts page: what is being typed, which field has the keys, and the
+/// template it edits when it was opened from the list.
+#[derive(Default)]
+pub(super) struct TemplateForm {
+    pub name: TextField,
+    pub body: TextField,
+    pub field: Option<TemplateField>,
+    /// The name the template had when Edit filled the form: a rename removes that one.
+    pub original: Option<String>,
+    /// Save was pressed with a name or a body still empty.
+    pub error: bool,
+}
+
+impl TemplateForm {
+    fn field_mut(&mut self, field: TemplateField) -> &mut TextField {
+        match field {
+            TemplateField::Name => &mut self.name,
+            TemplateField::Body => &mut self.body,
+        }
+    }
+
+    /// Puts `template` in the form, ready to be renamed or rewritten.
+    fn edit(&mut self, template: &templates::PromptTemplate) {
+        self.name = TextField::from_text(template.name.clone());
+        self.name.select_all();
+        self.body = TextField::from_text(template.body.clone());
+        self.field = Some(TemplateField::Name);
+        self.original = Some(template.name.clone());
+        self.error = false;
+    }
+
+    fn clear(&mut self) {
+        self.name = TextField::from_text("");
+        self.body = TextField::from_text("");
+        self.field = None;
+        self.original = None;
+        self.error = false;
     }
 }
 
@@ -181,6 +241,98 @@ impl Shell {
         cx.notify();
     }
 
+    /// Keeps the templates in the library, where the composer reads them at the next start
+    /// and the settings page right away.
+    fn save_templates(&self) {
+        let _ = self.lib().set_setting(templates::SETTING, &templates::encode_templates(&self.templates));
+    }
+
+    fn edit_template_field(&mut self, field: TemplateField, window: &mut Window, cx: &mut Context<Self>) {
+        self.template_form.field = Some(field);
+        self.template_form.error = false;
+        self.template_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn edit_template(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(template) = self.templates.iter().find(|template| template.name == name).cloned() else { return };
+        self.template_form.edit(&template);
+        self.template_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn delete_template(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !templates::remove_template(&mut self.templates, name) {
+            return;
+        }
+        self.save_templates();
+        if self.template_form.original.as_deref().is_some_and(|original| original.eq_ignore_ascii_case(name)) {
+            self.template_form.clear();
+        }
+        cx.notify();
+    }
+
+    fn save_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.template_form.name.text.clone();
+        let body = self.template_form.body.text.clone();
+        let original = self.template_form.original.clone();
+        let mut list = self.templates.clone();
+        let normalized = templates::normalize_name(&name);
+        // A rename takes the old name away before the new one is saved.
+        if let Some(original) = &original
+            && !original.eq_ignore_ascii_case(&normalized)
+        {
+            templates::remove_template(&mut list, original);
+        }
+        if !templates::upsert_template(&mut list, &name, &body) {
+            self.template_form.error = true;
+            cx.notify();
+            return;
+        }
+        self.templates = list;
+        self.save_templates();
+        self.template_form.clear();
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn clear_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.template_form.clear();
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Keys of the template form: Escape leaves it, Tab moves between its fields, Enter in
+    /// the name goes to the body, Enter in the body saves (Shift+Enter puts a line break).
+    fn template_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.template_form.field else { return };
+        cx.stop_propagation();
+        let stroke = &event.keystroke;
+        let primary = stroke.modifiers.control || stroke.modifiers.platform;
+        match stroke.key.as_str() {
+            "escape" => {
+                self.template_form.field = None;
+                self.focus.focus(window, cx);
+            }
+            "tab" => {
+                self.template_form.field = Some(field.other());
+                self.template_focus.focus(window, cx);
+            }
+            "enter" if primary => self.save_template(window, cx),
+            "enter" if field == TemplateField::Name => {
+                self.template_form.field = Some(TemplateField::Body);
+                self.template_focus.focus(window, cx);
+            }
+            "enter" if !stroke.modifiers.shift => self.save_template(window, cx),
+            _ => {
+                let multiline = field == TemplateField::Body;
+                self.template_form.field_mut(field).key_with_clipboard(event, multiline, cx);
+                self.template_form.error = false;
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_settings(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
         let nav = div()
@@ -214,6 +366,7 @@ impl Shell {
             SettingsPage::General => self.settings_general(&theme, cx),
             SettingsPage::Appearance => self.settings_appearance(&theme, cx),
             SettingsPage::Sessions => self.settings_sessions(&theme, cx),
+            SettingsPage::Prompts => self.settings_prompts(&theme, cx),
             SettingsPage::Harnesses => self.settings_harnesses(&theme, cx),
             SettingsPage::Hosts => self.settings_hosts(&theme, cx),
             SettingsPage::Terminal => self.settings_terminal(&theme, cx),
@@ -443,6 +596,134 @@ impl Shell {
                     button("settings-collapse", t("settings.apply"), theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_collapse_all(cx))).into_any_element(),
                     theme,
                 ))
+                .into_any_element(),
+        ]
+    }
+
+    fn settings_prompts(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let rows = self.templates.iter().enumerate().map(|(ix, template)| {
+            let edit_name = template.name.clone();
+            let delete_name = template.name.clone();
+            div()
+                .id(("settings-template", ix))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_h(px(34.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(7.))
+                .hover(|style| style.bg(theme.hover))
+                .child(div().flex_none().font_family(MONO).text_size(px(12.5)).child(format!("/{}", template.name)))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(theme.text_muted).child(templates::preview(&template.body)))
+                .child(
+                    button(SharedString::from(format!("settings-template-edit-{ix}")), t("settings.template_edit"), theme)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.edit_template(&edit_name, window, cx))),
+                )
+                .child(
+                    button(SharedString::from(format!("settings-template-delete-{ix}")), t("settings.template_delete"), theme)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.delete_template(&delete_name, cx))),
+                )
+        });
+        let list = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .when(self.templates.is_empty(), |this| {
+                this.child(div().px(px(10.)).py(px(8.)).text_size(px(12.5)).text_color(theme.text_muted).child(t("settings.template_empty")))
+            })
+            .children(rows);
+        let form = &self.template_form;
+        let name_focused = form.field == Some(TemplateField::Name);
+        let body_focused = form.field == Some(TemplateField::Body);
+        let name_box = div()
+            .id("settings-template-name")
+            .when(name_focused, |this| this.track_focus(&self.template_focus).on_key_down(cx.listener(Self::template_key)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.edit_template_field(TemplateField::Name, window, cx)))
+            .flex()
+            .items_center()
+            .h(px(32.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .bg(theme.main_bg)
+            .border_1()
+            .border_color(if name_focused { theme.accent } else { theme.border })
+            .text_size(px(13.))
+            .when(form.name.text.is_empty() && !name_focused, |this| {
+                this.child(div().text_color(theme.text_muted).child(t("settings.template_name_hint")))
+            })
+            .when(!form.name.text.is_empty() || name_focused, |this| {
+                this.children(text_field_children(&form.name, theme.text, theme.text, super::text_selection(theme), theme.caret, 16., name_focused))
+            });
+        let body_box = div()
+            .id("settings-template-body")
+            .when(body_focused, |this| this.track_focus(&self.template_focus).on_key_down(cx.listener(Self::template_key)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.edit_template_field(TemplateField::Body, window, cx)))
+            .flex()
+            .flex_col()
+            .min_h(px(70.))
+            .max_h(px(160.))
+            .overflow_y_scroll()
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .bg(theme.main_bg)
+            .border_1()
+            .border_color(if body_focused { theme.accent } else { theme.border })
+            .text_size(px(13.))
+            .when(form.body.text.is_empty() && !body_focused, |this| {
+                this.child(div().text_color(theme.text_muted).child(t("settings.template_body_hint")))
+            })
+            .when(!form.body.text.is_empty() || body_focused, |this| {
+                this.children(text_field_lines(&form.body, theme.text, theme.text, super::text_selection(theme), theme.caret, 18., body_focused))
+            });
+        let heading = match &form.original {
+            Some(name) => t("settings.template_editing").replace("{name}", name),
+            None => t("settings.template_new").to_owned(),
+        };
+        let form_box = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(theme.main_bg)
+            .border_1()
+            .border_color(theme.border)
+            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(heading))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(t("settings.template_name")))
+                    .child(name_box),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(t("settings.template_body")))
+                    .child(body_box),
+            )
+            .when(form.error, |this| this.child(div().text_size(px(11.5)).text_color(theme.error).child(t("settings.template_invalid"))))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(button("settings-template-save", t("settings.template_save"), theme).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.save_template(window, cx),
+                    )))
+                    .child(button("settings-template-clear", t("settings.template_cancel"), theme).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.clear_template(window, cx),
+                    ))),
+            );
+        vec![
+            group(t("settings.prompts"), theme)
+                .child(div().text_size(px(12.5)).text_color(theme.text_muted).child(t("settings.prompts_hint")))
+                .child(list)
+                .child(form_box)
                 .into_any_element(),
         ]
     }
