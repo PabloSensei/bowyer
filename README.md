@@ -55,7 +55,7 @@
   <img src=".github/readme/mission-control.gif" alt="Mission control: six Claude Code and Codex agents stream their tool calls in a grid of cards; one card asks to run rm -rf .cache/build and pulses, Allow once is clicked on the card and the agent finishes; a click on a Codex card opens its session, and the grid comes back with every card in its place" width="100%">
 </p>
 
-**Mission control** (`Ctrl+Shift+M`) shows every agent at work in one grid: up to nine cards, each with its harness, machine and state, the last hundred lines of its log (tool calls with a spinner, then a tick or a cross), how full its context is, its pace in tokens a second and what its last turn cost. A card that waits for you pulses, and a permission question is answered right on the card. A click opens the session; each card keeps its place.
+**Mission control** (`Ctrl+Shift+M`) shows every agent at work in one grid: up to nine cards, each with its harness, machine and state, full un-truncated messages and its recent log (tool calls with a spinner, then a tick or a cross; up to 500 lines for sessions loaded from history across all readable harnesses), how full its context is, its pace in tokens a second and what its last turn cost. A card that waits for you pulses, and a permission question is answered right on the card. A click opens the session; each card keeps its place.
 
 <p align="center">
   <img src=".github/readme/speed-and-search.gif" alt="Bowyer starts in about a third of a second with 788 sessions in the tree, opens a 400 MB Claude Code session in about a second, then Ctrl+K and the words webhook retry find seven sessions of Claude Code, Codex and OpenCode as they are typed, each with the sentence where the words matched" width="100%">
@@ -81,10 +81,10 @@
       <h3>Every session in one tree</h3>
       <ul>
         <li>Grouped by environment, harness and project, or by any one of them, with your own folders, drag and drop, pins, renames and four sort orders. Each machine (and the pinned sessions) is a card of its own, and one button opens the tree down to the session you have open.</li>
-        <li>Sub-agent and worktree sessions fold under the session that started them, and so do sessions Claude's desktop app started separately. Long projects show the latest ten with <i>Show more</i>, and one button collapses everything.</li>
+        <li>Sub-agent, worktree and <code>opencode --title</code> child sessions fold under the session that started them across harnesses, and so do sessions Claude's desktop app started separately. Long projects show the latest ten with <i>Show more</i>, and one button collapses everything.</li>
         <li>Each harness has a pixel critter of its own, so a glance tells Claude Code from Codex, OpenCode, Pi or Antigravity.</li>
-        <li>Sessions running in a terminal elsewhere show <i>working</i>, <i>waiting</i> or <i>your turn</i>, and the taskbar flashes when one needs you.</li>
-        <li><code>Ctrl+K</code> searches titles, prompts, folders and the whole conversation text (SQLite FTS5); each result shows the sentence where the words matched.</li>
+        <li>Sessions running in a terminal elsewhere show <i>working</i>, <i>waiting</i> or <i>your turn</i>, background sessions mark unread when a turn finishes, and the taskbar flashes when one needs you.</li>
+        <li><code>Ctrl+K</code> searches titles, prompts, folders and the whole conversation text (SQLite FTS5); each result shows the sentence where the words matched. <code>Alt+Left</code>/<code>Alt+Right</code> walk visited sessions and <code>Ctrl+Tab</code> toggles the last two.</li>
         <li><i>Delete session</i> moves a Claude Code or Codex session into <code>~/.bowyer-trash</code> on its machine. Both side panels hide into thin stripes at the window's edges (<code>Ctrl+B</code>, <code>Ctrl+Alt+B</code>).</li>
       </ul>
     </td>
@@ -100,9 +100,9 @@
       <h3>A chat, not a terminal dump</h3>
       <ul>
         <li>Markdown with tables, highlighted code with Copy and Run, folded thinking, and tool calls folded into one line per run that opens into the commands, their output and the diffs.</li>
-        <li>Background task notices, what a hook told the model and the summary a harness writes when it compacts the context each shrink to one short line.</li>
-        <li>Paste screenshots, drop files, <code>/</code> for commands and skills (yours, the project's and those of plugins turned on, with their descriptions), <code>@</code> for files of the session's folder. Select text across messages and ask about it; every prompt and answer has its time and a copy button, and a file an answer names opens, shows in its folder or copies its path from a right click.</li>
-        <li>The machine the session runs on stays at the top of the conversation, so a prompt does not go to the wrong host.</li>
+        <li>Background task notices, what a hook told the model and the summary a harness writes when it compacts the context (including Antigravity checkpoints) each shrink to one short line.</li>
+        <li>Paste screenshots, drop files, <code>/</code> for commands, skills and saved prompt templates (yours, the project's and plugins', with descriptions), <code>@</code> for files of the session's folder, and Up/Down for prompt history while each session keeps its own draft. <code>Ctrl+F</code> searches inside the open conversation and highlights every match, <code>Alt+Up</code>/<code>Alt+Down</code> jump between prompts, text selection asks across messages, every turn has copy/time buttons, and named files open or reveal on right-click.</li>
+        <li>The machine and a clickable project badge (copy path, open folder, start a new session here) stay at the top of the conversation, so prompts go to the right host and folder.</li>
         <li>A prompt shows the moment it is sent. When the model cannot be reached, a line over the composer says so, with the try and the wait (Claude Code and Codex); a harness that has said nothing for 30 seconds is named too, and Mission control's cards say the same.</li>
         <li>Claude Code and OpenCode ask before a command or an edit their settings don't allow, right in the window; Claude's questions come with their choices and a field for your own answer.</li>
         <li>Send another prompt while a turn runs and it goes next, or straight in while Claude Code waits for a command it left in the background (listed above the composer, each with its own stop).</li>
@@ -119,8 +119,8 @@
         <li>The context window split by what fills it; for Claude Code exactly as Claude counts it, with system prompt, tools, MCP servers, skills and messages.</li>
         <li>The plan's five-hour and weekly limits, asked from Claude Code or Antigravity's <code>agy</code> without a model call (Antigravity's per group of models), or an API account's spending this month, with 30 days of history.</li>
         <li>Antigravity sessions show their model, context and tokens too, read from the conversation's own database.</li>
-        <li>Token totals, cost at API prices per call, the price of the next turn and of a compaction at the current cache state, a countdown for the prompt cache, and while it is warm, what the same would cost once it is cold.</li>
-        <li>Every file the session changed as a tree, every command it ran, and the sub-agents it started, the latest ten first.</li>
+        <li>Token totals and a segmented chart by input, cache write, cache read and output, cache hit rate, cost at API prices (Anthropic, DeepSeek, OpenAI and Gemini), the price of the next turn and of a compaction at the current cache state, a countdown for the prompt cache, and while it is warm, what the same would cost once it is cold.</li>
+        <li>Every file the session changed as a tree, every command it ran (click a command for full details), and the sub-agents it started, the latest ten first.</li>
         <li>Each section folds by its title; the context title keeps a small gauge of how full the window is.</li>
       </ul>
     </td>
@@ -146,13 +146,14 @@
 
 And more:
 
-- **A branch of its own.** A new session can start in a Git worktree on a branch of its own, so the agent's edits stay apart from your checkout. The branch shows in the session's header with its commits and uncommitted files; one click merges it back with a merge commit or throws it away, each after a question. A conflict leaves both sides as they were.
+- **Transfer between harnesses and models.** Move any session from its header **Transfer** button, the tree menu, or `/transfer`: reuse an existing compact checkpoint, run `/compact` (or a read-only handoff summary turn) first, or build a Markdown digest locally without a model call, pick the target harness, model and effort, and start a fresh session with optional next-task instructions.
+- **A branch of its own.** A new session can start in a Git worktree on a branch of its own, so the agent's edits stay apart from your checkout (type to filter and use arrows to pick a project in New session). The branch shows in the session's header with its commits and uncommitted files; one click merges it back with a merge commit or throws it away, each after a question. A conflict leaves both sides as they were.
 - **SSH hosts from the window.** A window of their own lists your hosts with how each signs in and whether it can be read; a host's page shows the full error, its `~/.ssh/config` entry, the harnesses found there with their versions and sessions, and lets you check it again or remove it. Add `user@host` (or pick one of your `~/.ssh/config` hosts) with a key of its own or a password kept by the system: Windows Credential Manager, the macOS Keychain, or the Secret Service keyring on Linux (GNOME Keyring, KWallet, KeePassXC; the Linux keyring tried against a test keyring only). The connection is checked before it is saved, an unknown host key is shown by its fingerprint before you trust it, and sessions on the host appear next to local ones.
 - **Memory for your agents.** `bowyer mcp` is an MCP server with one `recall` tool: an agent asks "did we solve this before?" and gets the past sessions of the project with their problem, fix, commit and ticket, then reads the parts it needs. Short digests of sessions can be written by a cheap model on request. One switch turns it off, another turns it off for a single project, and the window shows the command that connects it to Claude Code, Codex or OpenCode. Claude Code on an SSH host reaches it too, through a tunnel the window keeps open, with a token of that host's own.
 - **Harness versions** next to each harness in the tree, the composer and the new-session dialog, with an arrow when a newer release is out: it runs the harness's own update in a terminal tab. A harness that is not installed shows its official install command (OpenCode 2 included); a window with no sessions yet starts with the harnesses it found and the commands for the rest.
 - **Any model the harness knows.** OpenCode, Antigravity and Pi pick their model from their own list (`opencode models`, `agy models`, `pi --list-models`): type to search, narrow it to one provider, or type an id whole. Claude Code, Codex and Pi also take an effort level per session.
-- **MCP servers, plugins and skills** of each harness at a glance, in groups with their counts; Claude Code plugins and skills switch on and off (Bowyer keeps a backup of the settings it changes).
-- **Settings in one place,** in a dialog over the window: language, appearance, sessions, harnesses, SSH hosts, terminal, search, memory and updates.
+- **MCP servers, plugins and skills** of each harness (including Antigravity) at a glance, in groups with their counts; Claude Code plugins and skills switch on and off (Bowyer keeps a backup of the settings it changes).
+- **Settings in one place,** in a dialog over the window: language, appearance, sessions, prompt templates, harnesses, SSH hosts, terminal, search, memory and updates.
 - **Quits cleanly.** When a turn is at work, a command an agent left in the background still runs, or a terminal runs a program, quitting asks first, then stops them and waits for them to end. A harness that only waits for you and a shell at its prompt are stopped without a question.
 - **Stays awake while agents work.** While a turn runs, an agent's background command goes on, or a terminal is busy, the computer does not go to sleep (the screen may still turn off). One switch in the settings turns it off.
 - **Themes.** Nine built in (Dark, Light, High Contrast, Retro, Nord, Mocha, Paper, the violet Nightfall and the pink-and-blue Neon Dusk), your own as JSON with a live editor, and import of VS Code themes and IntelliJ `.icls` schemes. The interface speaks English, Simplified Chinese, Spanish, Brazilian Portuguese, German, French, Japanese and Russian.
@@ -160,7 +161,7 @@ And more:
 - **Recent sessions on top.** Under the pinned ones, the sessions at work last (5 by default, or 3, 10, 20 or none in Settings), each still in its place in the tree too.
 - **Keeps the prompt cache while you are away, when it pays.** Turn it on for a Claude Code session in its cost panel (or for all in Settings): shortly before the cache expires Bowyer pings the session with a call that only reads the cache and is stopped before the answer, for as long as the pings cost less than coming back cold would; then it compacts the session if that pays, or lets the cache go.
 - **Answer with a click.** When an answer ends with a question, buttons over the composer offer its options, or yes and no; the first shows greyed in the empty field and Tab puts it there. They come from the answer's own text, for every harness, with no extra model call.
-- **Export to Markdown.** A session from its menu or with `/export`: what was said, with each tool call folded under its summary.
+- **Export and compact.** Export any session to Markdown from its menu or `/export` with folded tool calls, and run `/compact` in-window for both Claude Code and Antigravity.
 - **Updates itself** from a signed feed: it checks on start and twice a day, and installs only when you click.
 
 ## Install
@@ -227,7 +228,7 @@ Known limitations:
 - Linux and macOS are built and tested by CI, but used far less than the Windows build.
 - Claude Code and OpenCode are used every day. Codex's session files and its live stream were checked against Codex 0.172 in a run its API refused (no model was called); a real Codex turn has not been run yet. DeepSeek Harness support is written from its sources and has not been tried against a real installation.
 - Typing through a Japanese, Chinese or Korean input method (IME) in the message field is new and has not been tried with a real IME yet.
-- Pi and Antigravity sessions are read from real installations; turns of both from the window are new. Conversations of the Antigravity IDE can be read but not continued (only the IDE goes on with them), and Antigravity on an SSH host shows its conversations without titles, folders, models or tokens.
+- Pi and Antigravity sessions are read from real installations; turns of both from the window are new. Conversations of the Antigravity IDE can be read but not continued (only the IDE goes on with them).
 - A session in a branch of its own has been tried on this computer only, not over SSH.
 - The packages are not code-signed or notarized.
 - The notification area icon is on Windows and Linux; macOS has none yet. On Linux it has been tried against a test panel only.

@@ -149,11 +149,12 @@ pub(super) enum Command {
     Terminal,
     Resume,
     Compact,
+    Transfer,
     Export,
 }
 
 impl Command {
-    const ALL: [Command; 9] = [
+    const ALL: [Command; 10] = [
         Command::New,
         Command::Model,
         Command::Permission,
@@ -162,6 +163,7 @@ impl Command {
         Command::Terminal,
         Command::Resume,
         Command::Compact,
+        Command::Transfer,
         Command::Export,
     ];
 
@@ -175,6 +177,7 @@ impl Command {
             Command::Terminal => "terminal",
             Command::Resume => "resume",
             Command::Compact => "compact",
+            Command::Transfer => "transfer",
             Command::Export => "export",
         }
     }
@@ -693,6 +696,7 @@ impl Shell {
                 let _ = (&env, &summary);
                 self.compact(cx);
             }
+            Command::Transfer => self.open_transfer(window, cx),
             Command::Export => self.export_session(summary.key.clone(), cx),
         }
         cx.notify();

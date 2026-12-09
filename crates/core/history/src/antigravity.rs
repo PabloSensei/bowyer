@@ -285,6 +285,24 @@ pub fn parse(steps: &[Value]) -> Parsed {
                     *result = Some(ToolResult { text: text("content").to_owned(), is_error: text("status") == "ERROR" });
                 }
             }
+            ("SYSTEM", "CHECKPOINT") => {
+                waiting.clear();
+                let content = text("content").trim().to_owned();
+                if !content.is_empty() {
+                    transcript.entries.push(Entry {
+                        id: index.to_string(),
+                        role: Role::User,
+                        timestamp_ms: time,
+                        blocks: vec![Block::Text { text: content }],
+                        model: None,
+                        usage: None,
+                        compact_summary: true,
+                    });
+                }
+                if text("status") == "DONE" {
+                    parsed.turn = Some(TurnState::Idle);
+                }
+            }
             ("SYSTEM", "ERROR_MESSAGE") if !text("content").trim().is_empty() => {
                 // An error ends the turn: the user goes on.
                 waiting.clear();
@@ -1274,5 +1292,32 @@ mod tests {
         assert_eq!(transcript.entries.len(), 2);
         assert_eq!(transcript.total_usage.output, 30);
         assert_eq!(transcript.last_usage.map(|u| u.context()), Some(2_050));
+    }
+
+    #[test]
+    fn checkpoint_becomes_a_compact_summary_entry_and_marks_turn_idle() {
+        let mut steps = conversation();
+        steps.push(serde_json::json!({
+            "step_index": 6,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-03-01T10:01:00Z",
+            "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"
+        }));
+        steps.push(serde_json::json!({
+            "step_index": 7,
+            "source": "SYSTEM",
+            "type": "CHECKPOINT",
+            "status": "DONE",
+            "created_at": "2026-03-01T10:01:01Z",
+            "content": "# Resuming from a compaction\n\nSummary body."
+        }));
+        let parsed = parse(&steps);
+        assert_eq!(parsed.turn, Some(TurnState::Idle));
+        let last = parsed.transcript.entries.last().expect("checkpoint entry");
+        assert_eq!(last.role, Role::User);
+        assert!(last.compact_summary);
+        assert!(matches!(&last.blocks[..], [Block::Text { text }] if text.contains("Summary body.")));
     }
 }

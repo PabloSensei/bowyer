@@ -318,7 +318,7 @@ impl Shell {
         }
     }
 
-    fn set_composer_effort(&self, harness: &HarnessKind, effort: Option<&str>) {
+    pub(super) fn set_composer_effort(&self, harness: &HarnessKind, effort: Option<&str>) {
         let library = self.lib();
         if let Some(key) = self.open_session_key() {
             let _ = library.set_setting(&choice_setting("effort", &key), effort.unwrap_or(""));
@@ -489,7 +489,7 @@ impl Shell {
         self.open_draft(start.env, start.harness, Some(start.cwd), window, cx);
     }
 
-    fn open_draft(&mut self, env: EnvId, harness: HarnessKind, cwd: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_draft(&mut self, env: EnvId, harness: HarnessKind, cwd: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.mission = None;
         let shared = self.env_for(&env);
         let summary = SessionSummary {

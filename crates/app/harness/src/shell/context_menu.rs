@@ -27,6 +27,7 @@ enum MenuAction {
     ResetName,
     MoveOut,
     CopyId,
+    Transfer,
     Export,
     DeleteSession,
     /// A harness group: run the harness's update, or ask for versions again.
@@ -85,6 +86,7 @@ impl Shell {
                 self.status = Some(format!("{}: {}", t("code.copied"), key.id));
             }
             (MenuAction::DeleteSession, TreeNodeKind::Session(key)) => self.delete_session(key.clone(), cx),
+            (MenuAction::Transfer, TreeNodeKind::Session(key)) => self.open_transfer_for(key.clone(), window, cx),
             (MenuAction::Export, TreeNodeKind::Session(key)) => self.export_session(key.clone(), cx),
             (MenuAction::UpdateHarness, _) => {
                 if let Some((env, harness)) = row.harness.clone() {
@@ -240,6 +242,7 @@ impl Shell {
                     entries.push((MenuAction::MoveOut, t("menu.move_out"), false));
                 }
                 entries.push((MenuAction::CopyId, t("menu.copy_id"), false));
+                entries.push((MenuAction::Transfer, t("menu.transfer"), false));
                 entries.push((MenuAction::Export, t("menu.export"), false));
                 let own_files = self.summary(key).and_then(history::session_files).is_some();
                 let label = match (menu.confirm_delete, own_files) {

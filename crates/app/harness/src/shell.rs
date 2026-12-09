@@ -59,6 +59,7 @@ mod update_view;
 pub use titlebar::window_options;
 mod ssh_view;
 mod new_session;
+mod transfer;
 mod harness_view;
 mod turn_view;
 mod spend_view;
@@ -949,6 +950,8 @@ pub struct Shell {
     rename_scroll: ScrollHandle,
     /// The dialog of a new session, when open.
     new_session: Option<new_session::NewSession>,
+    /// The dialog for transferring a session to another harness or model, when open.
+    transfer: Option<transfer::TransferDialog>,
 
     selected: Option<SessionKey>,
     /// The sessions opened in order, for Alt+Left, Alt+Right and Ctrl+Tab.
@@ -1265,6 +1268,7 @@ impl Shell {
             rename_focus: cx.focus_handle(),
             rename_scroll: ScrollHandle::new(),
             new_session: None,
+            transfer: None,
             selected: None,
             history: SessionHistory::default(),
             open: None,
@@ -3058,6 +3062,7 @@ impl Shell {
     fn conversation_keys_free(&self, window: &Window, cx: &App) -> bool {
         self.settings.is_none()
             && self.new_session.is_none()
+            && self.transfer.is_none()
             && self.ssh_form.is_none()
             && self.viewer.is_none()
             && self.mission.is_none()
@@ -3075,6 +3080,7 @@ impl Shell {
         if self.ssh_form.is_some() {
             return;
         }
+        if self.transfer.as_ref().is_some_and(|d| d.has_key_focus(window)) { return; }
         // The project menu keeps Escape before anything else takes it: a turn at work would
         // otherwise stop, and the menu would stay open.
         if stroke.key == "escape" && self.project_menu && self.settings.is_none() && self.viewer.is_none() && self.mission.is_none() {
@@ -4404,6 +4410,11 @@ impl Shell {
                                 cx.notify();
                             })),
                     )
+                    .children((!summary.key.id.is_empty()).then(|| {
+                        chip("session-transfer", t("transfer"), &theme)
+                            .tooltip(|_, cx| tooltip(t("transfer.tip"), None, cx))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_transfer(window, cx)))
+                    }))
                     .child(icon_button("extensions", "nodes/plugin", t("mcp"), None, &theme).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| this.toggle_extensions(cx),
                     )))
@@ -6449,6 +6460,7 @@ impl Render for Shell {
         let resize_border = self.render_resize_border(window);
         let settings = self.settings.map(|page| self.render_settings(page, window, cx));
         let new_session = self.render_new_session(window, cx);
+        let transfer = self.render_transfer(window, cx);
         let ssh_dialog = self.render_ssh_dialog(window, cx);
         let skill_ask = self.render_skill_ask(cx);
         let quit_ask = self.render_quit_ask(cx);
@@ -6495,6 +6507,7 @@ impl Render for Shell {
             .children(selection_bubble)
             .children(path_menu)
             .children(new_session)
+            .children(transfer)
             .children(ssh_dialog)
             .children(skill_ask)
             .children(quit_ask)
