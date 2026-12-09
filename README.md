@@ -46,7 +46,7 @@
 </p>
 
 <p align="center">
-  <img src=".github/readme/hero.png" alt="Bowyer in the Nightfall theme: the session tree groups sessions by environment, harness and project, each with its harness's pixel critter, with three agent sessions under the Claude Code session that started them; the conversation shows folded tool calls and a code block above a composer with its own model and effort, and the side panel shows folding sections for the context window, plan limits, the session cost and the changed files" width="100%">
+  <img src=".github/readme/hero.png" alt="Bowyer in the Light theme: the session tree groups sessions by environment, harness and project, each with its harness's pixel critter, with three agent sessions under the Claude Code session that started them; the conversation shows folded tool calls and a code block above a composer with its own model and effort, and the side panel shows folding sections for the context window, plan limits, the session cost and the changed files" width="100%">
 </p>
 
 ## See it at work
@@ -89,7 +89,7 @@
       </ul>
     </td>
     <td width="50%" valign="top">
-      <img src=".github/readme/tree.png" alt="The session tree in the Nightfall theme: This computer, then Claude Code, OpenCode and Codex, then projects, each session with its harness's pixel critter; under shop-api a Claude Code session marked your turn with three agent sessions nested under it">
+      <img src=".github/readme/tree.png" alt="The session tree in the Light theme: This computer, then Claude Code, OpenCode and Codex, then projects, each session with its harness's pixel critter; under shop-api a Claude Code session marked your turn with three agent sessions nested under it">
     </td>
   </tr>
   <tr>
@@ -125,12 +125,12 @@
       </ul>
     </td>
     <td width="50%" valign="top">
-      <img src=".github/readme/session.png" alt="The Session panel in the Nightfall theme with folding sections: context 51k of 1M split into six parts, plan limits folded, session cost $0.227 with a warm prompt cache, token totals, changed files and commands" width="60%">
+      <img src=".github/readme/session.png" alt="The Session panel in the Light theme with folding sections: context 51k of 1M split into six parts, plan limits folded, session cost $0.227 with a warm prompt cache, token totals, changed files and commands" width="60%">
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src=".github/readme/diff.png" alt="A diff of checkout.rs from the Changes tab in the Nightfall theme, with Stage and Discard for the hunk and Stage file for the whole file">
+      <img src=".github/readme/diff.png" alt="A diff of checkout.rs from the Changes tab in the Light theme, with Stage and Discard for the hunk and Stage file for the whole file">
     </td>
     <td width="50%" valign="top">
       <h3>Files, Git and a terminal</h3>
