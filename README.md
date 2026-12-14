@@ -52,7 +52,7 @@
 ## See it at work
 
 <p align="center">
-  <img src=".github/readme/mission-control.gif" alt="Mission control: six Claude Code and Codex agents stream their tool calls in a grid of cards; one card asks to run rm -rf .cache/build and pulses, Allow once is clicked on the card and the agent finishes; a click on a Codex card opens its session, and the grid comes back with every card in its place" width="100%">
+  <img src=".github/readme/mission-control.gif" alt="Mission control: a tree of over 1,000 sessions across This computer and three SSH hosts opens into a 3x3 grid of nine live Claude Code, Codex and OpenCode cards; one card asks to run rm -rf .cache/build and pulses, Allow once is clicked on the card so all nine agents run in parallel, a click on a Codex card opens its live session with context and API cost, and the grid comes back with every card in its place" width="100%">
 </p>
 
 **Mission control** (`Ctrl+Shift+M`) shows every agent at work in one grid: up to nine cards, each with its harness, machine and state, full un-truncated messages and its recent log (tool calls with a spinner, then a tick or a cross; up to 500 lines for sessions loaded from history across all readable harnesses), how full its context is, its pace in tokens a second and what its last turn cost. A card that waits for you pulses, and a permission question is answered right on the card. A click opens the session; each card keeps its place.
