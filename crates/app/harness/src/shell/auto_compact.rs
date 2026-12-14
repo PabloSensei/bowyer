@@ -38,8 +38,6 @@ const PING_PROMPT: &str = "(Bowyer keeps the prompt cache of this session warm; 
 
 /// The thresholds of the settings, in dollars at API prices; 0 turns it off.
 pub(crate) const THRESHOLDS: [f64; 5] = [0.0, 0.10, 0.25, 0.50, 1.00];
-/// The threshold of a session switched on while the settings have it off.
-pub(crate) const DEFAULT_THRESHOLD: f64 = 0.25;
 
 /// What the window does next for a session the user is away from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +60,8 @@ pub(super) struct Chain {
     ttl_ms: i64,
     /// When the turn ended: a session written to later went on elsewhere.
     after_ms: i64,
+    /// The session's `updated_ms` when the chain began (protects against host clock skew).
+    baseline_updated_ms: i64,
     pub bet: CompactBet,
     pub pings: u32,
     /// What the pings cost so far, at API prices.
@@ -95,6 +95,8 @@ pub(super) struct Keep {
     last_turns: HashMap<SessionKey, (TurnSpec, Transcript)>,
     /// Sessions whose running turn is a compaction the window started by itself.
     pub compacting: HashSet<SessionKey>,
+    /// Sessions whose keep-warm ping call is currently in flight.
+    pinging: HashSet<SessionKey>,
     /// When the last ping of each session went out, since its last turn: the cache lives
     /// from then.
     pinged: HashMap<SessionKey, i64>,
@@ -117,15 +119,25 @@ impl Keep {
     }
 }
 
-/// Whether a compaction with `bet` is worth taking with the threshold `min`.
-pub(crate) fn pays(bet: &CompactBet, min: f64) -> bool {
-    min > 0.0 && bet.saving() >= min && bet.saving() >= bet.compact_now
+/// Minimum cold-cache extra cost needed for a threshold: `None` is off, `Some(0.0)` means
+/// the user turned it on explicitly for this session (keep warm whenever it saves > $0).
+fn threshold_ok(saving: f64, min: Option<f64>) -> bool {
+    match min {
+        None => false,
+        Some(m) if m <= 0.0 => saving > 0.0,
+        Some(m) => saving >= m,
+    }
+}
+
+/// Whether a compaction with `bet` is worth taking under `min`.
+pub(crate) fn pays(bet: &CompactBet, min: Option<f64>) -> bool {
+    threshold_ok(bet.saving(), min) && bet.saving() >= bet.compact_now
 }
 
 /// The next step after `pings` pings that cost `spent`: another ping while all of them stay
 /// within what giving up costs; then the compaction, if allowed and it pays; else nothing.
-pub(crate) fn next_step(bet: &CompactBet, min: f64, compact: bool, pings: u32, spent: f64) -> Option<Step> {
-    if min <= 0.0 || bet.let_go() < min {
+pub(crate) fn next_step(bet: &CompactBet, min: Option<f64>, compact: bool, pings: u32, spent: f64) -> Option<Step> {
+    if !threshold_ok(bet.let_go(), min) {
         return None;
     }
     let compacts = compact && pays(bet, min);
@@ -139,13 +151,14 @@ pub(crate) fn next_step(bet: &CompactBet, min: f64, compact: bool, pings: u32, s
     }
 }
 
-/// The threshold of a session: its own switch, if the user set one, over the settings'
-/// `min`; turned on while the settings have it off, it takes the default.
-fn session_min(switch: Option<bool>, min: f64) -> f64 {
+/// Effective threshold for a session: an explicit per-session toggle (`Some(true)`) keeps it
+/// warm without rejecting smaller contexts behind a dollar threshold; `Some(false)` turns it off;
+/// `None` follows the global `min` setting.
+fn session_threshold(switch: Option<bool>, min: f64) -> Option<f64> {
     match switch {
-        Some(false) => 0.0,
-        Some(true) if min <= 0.0 => DEFAULT_THRESHOLD,
-        _ => min,
+        Some(false) => None,
+        Some(true) => Some(0.0),
+        None => (min > 0.0).then_some(min),
     }
 }
 
@@ -186,7 +199,15 @@ impl Shell {
     /// A chain from the last turn of `key`, while its cache holds.
     fn start_chain(&mut self, key: &SessionKey, cx: &mut Context<Self>) {
         let Some((spec, turn)) = self.keep.last_turns.get(key).cloned() else { return };
-        let Some(model) = turn.model.clone().or_else(|| spec.model.clone()) else { return };
+        let Some(model) = turn
+            .model
+            .clone()
+            .or_else(|| spec.model.clone())
+            .or_else(|| self.open.as_ref().filter(|o| o.summary.key == *key).and_then(|o| o.model.clone()))
+            .or_else(|| self.summaries.iter().find(|s| s.key == *key).and_then(|s| s.model.clone()))
+        else {
+            return;
+        };
         let (Some(request_ms), Some(usage)) = (turn.last_request_ms, turn.last_usage) else { return };
         // A ping since the turn read the cache later.
         let request_ms = self.keep.pinged.get(key).map_or(request_ms, |pinged| request_ms.max(*pinged));
@@ -196,14 +217,27 @@ impl Shell {
         let Some(bet) = pricing::compact_bet(&model, usage.context(), long_cache) else { return };
         self.keep.next_chain += 1;
         let id = self.keep.next_chain;
+        let baseline_updated_ms = self.summaries.iter().find(|s| s.key == *key).map_or(0, |s| s.updated_ms);
         self.keep.chains.insert(key.clone(), id);
-        let chain = Chain { key: key.clone(), id, spec, model, context: usage.context(), ttl_ms, after_ms: now, bet, pings: 0, spent: 0.0 };
+        let chain = Chain {
+            key: key.clone(),
+            id,
+            spec,
+            model,
+            context: usage.context(),
+            ttl_ms,
+            after_ms: now,
+            baseline_updated_ms,
+            bet,
+            pings: 0,
+            spent: 0.0,
+        };
         self.plan_step(chain, request_ms, cx);
     }
 
     /// The next step of `chain`, whose last call went out at `request_ms`.
     fn plan_step(&mut self, chain: Chain, request_ms: i64, cx: &mut Context<Self>) {
-        let Some(step) = next_step(&chain.bet, self.auto_compact_min_for(&chain.key), self.keep.compact, chain.pings, chain.spent) else {
+        let Some(step) = next_step(&chain.bet, self.threshold_for(&chain.key), self.keep.compact, chain.pings, chain.spent) else {
             if chain.pings > 0 {
                 self.keep.let_go.insert(chain.key.clone());
             }
@@ -212,14 +246,18 @@ impl Shell {
         let now = now_ms();
         let lead = if chain.spec.ssh.is_some() { LEAD_HOST_MS } else { LEAD_LOCAL_MS };
         let expires_ms = request_ms + chain.ttl_ms;
-        let starts_ms = expires_ms - lead;
-        if starts_ms <= now {
+        // Too close to expiry for a call to land while still warm.
+        if now >= expires_ms - 3_000 {
             return;
         }
+        // If less than `lead` remains (for example right after clicking), fire immediately.
+        let starts_ms = (expires_ms - lead).max(now);
         let (key, id, wait) = (chain.key.clone(), chain.id, (starts_ms - now) as u64);
         self.keep.planned.push(Planned { chain, step, request_ms, starts_ms, expires_ms });
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
+            if wait > 0 {
+                cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
+            }
             this.update(cx, |this, cx| this.run_step(&key, id, request_ms, cx)).ok();
         })
         .detach();
@@ -232,14 +270,15 @@ impl Shell {
         let Some(at) = self.keep.planned.iter().position(|planned| planned.chain.key == *key && planned.chain.id == id && planned.request_ms == request_ms) else { return };
         let planned = self.keep.planned.remove(at);
         let now = now_ms();
-        if self.keep.chains.get(key) != Some(&id) || self.auto_compact_min_for(key) <= 0.0 || self.quitting() || now >= planned.expires_ms - 3_000 {
+        if self.keep.chains.get(key) != Some(&id) || self.threshold_for(key).is_none() || self.quitting() || now >= planned.expires_ms - 3_000 {
             return;
         }
         if self.runs.iter().any(|run| run.key == *key && !run.finished) {
             return;
         }
         let summary = self.summaries.iter().find(|s| s.key == *key);
-        if summary.is_some_and(|s| s.updated_ms > planned.chain.after_ms + 15_000) {
+        let baseline = planned.chain.baseline_updated_ms.max(planned.chain.after_ms);
+        if summary.is_some_and(|s| s.updated_ms > baseline + 15_000) {
             return;
         }
         let title = summary.map(session_title).unwrap_or_else(|| key.id.clone());
@@ -287,13 +326,14 @@ impl Shell {
                 return;
             }
         };
+        self.keep.pinging.insert(chain.key.clone());
         let (stop, mut events) = turn.into_parts();
         let done = Arc::new(AtomicBool::new(false));
         let (late, late_done, wait) = (stop.clone(), done.clone(), (planned.expires_ms - sent).max(1_000) as u64);
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
             if !late_done.load(Ordering::SeqCst) {
-                late.stop();
+                cx.background_spawn(async move { late.stop(); }).detach();
             }
         })
         .detach();
@@ -303,8 +343,15 @@ impl Shell {
                 match event {
                     LiveEvent::Call(usage) => {
                         call = Some(usage);
-                        stop.stop();
+                        cx.background_spawn({
+                            let stop = stop.clone();
+                            async move { stop.stop(); }
+                        })
+                        .detach();
                         break;
+                    }
+                    LiveEvent::Permission(ask) => {
+                        let _ = ask.reply.send(None);
                     }
                     LiveEvent::Finished { .. } => break,
                     _ => {}
@@ -318,7 +365,9 @@ impl Shell {
 
     /// After a ping: the next step from it, unless it missed the cache or failed.
     fn pinged(&mut self, mut chain: Chain, sent: i64, call: Option<Usage>, cx: &mut Context<Self>) {
+        self.keep.pinging.remove(&chain.key);
         if self.keep.chains.get(&chain.key) != Some(&chain.id) {
+            cx.notify();
             return;
         }
         let title = self.summaries.iter().find(|s| s.key == chain.key).map_or_else(|| chain.key.id.clone(), |s| session_title(s));
@@ -349,18 +398,26 @@ impl Shell {
         self.keep.pinged.get(key).copied()
     }
 
+    /// Whether a keep-warm ping call is currently running for `key`.
+    pub(super) fn is_pinging(&self, key: &SessionKey) -> bool {
+        self.keep.pinging.contains(key)
+    }
+
     /// The open session, its switch on and nothing kept for it: a chain from its history,
     /// with the model it ran on, so the pings find the cache its last call left.
     pub(super) fn keep_from_history(&mut self, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
         let key = open.summary.key.clone();
-        if key.harness != HarnessKind::Claude || key.id.is_empty() || self.auto_compact_min_for(&key) <= 0.0 || self.keep.chains.contains_key(&key) {
+        if key.harness != HarnessKind::Claude || key.id.is_empty() || !self.keep_enabled(&key) || self.keep.chains.contains_key(&key) {
             return;
         }
         if self.runs.iter().any(|run| run.key == key && !run.finished) {
             return;
         }
-        let (Some(model), Some(usage)) = (open.model.clone(), open.last_usage) else { return };
+        let Some(model) = open.model.clone().or_else(|| open.summary.model.clone()) else { return };
+        let Some(usage) = open.last_usage.or_else(|| (open.breakdown.total > 0).then_some(Usage { input: open.breakdown.total, ..Default::default() })) else {
+            return;
+        };
         let Some(request_ms) = open.last_request_ms.or(open.last_call_ms).filter(|ms| *ms > 0) else { return };
         if self.keep.from_history.get(&key) == Some(&request_ms) {
             return;
@@ -402,16 +459,23 @@ impl Shell {
     /// that had none.
     fn replan(&mut self, cx: &mut Context<Self>) {
         let mut planned = std::mem::take(&mut self.keep.planned);
+        let mut dropped = Vec::new();
         planned.retain_mut(|planned| {
             let chain = &planned.chain;
-            match next_step(&chain.bet, self.auto_compact_min_for(&chain.key), self.keep.compact, chain.pings, chain.spent) {
+            match next_step(&chain.bet, self.threshold_for(&chain.key), self.keep.compact, chain.pings, chain.spent) {
                 Some(step) => {
                     planned.step = step;
                     true
                 }
-                None => false,
+                None => {
+                    dropped.push(chain.key.clone());
+                    false
+                }
             }
         });
+        for key in dropped {
+            self.keep.chains.remove(&key);
+        }
         self.keep.planned = planned;
         let keys: Vec<SessionKey> = self.keep.last_turns.keys().filter(|key| !self.keep.planned.iter().any(|planned| planned.chain.key == **key)).cloned().collect();
         for key in keys {
@@ -422,13 +486,19 @@ impl Shell {
         cx.notify();
     }
 
-    /// What being away from `key` must cost for the window to act: the session's own switch
-    /// over the settings.
-    pub(super) fn auto_compact_min_for(&self, key: &SessionKey) -> f64 {
-        session_min(self.keep.switches.get(&key.encode()).copied(), self.keep.min)
+    /// Effective cold-cost threshold for `key`: `None` is disabled, `Some(0.0)` means enabled
+    /// for this session regardless of global dollar threshold.
+    pub(super) fn threshold_for(&self, key: &SessionKey) -> Option<f64> {
+        session_threshold(self.keep.switches.get(&key.encode()).copied(), self.keep.min)
     }
 
-    /// The switch of one session: off ends its chain, on starts one from its last turn here.
+    /// Whether keep-warm cache is enabled for `key` (per-session switch or global setting).
+    pub(super) fn keep_enabled(&self, key: &SessionKey) -> bool {
+        self.threshold_for(key).is_some()
+    }
+
+    /// The switch of one session: off ends its chain, on starts one immediately from its last turn
+    /// or loaded history.
     pub(super) fn set_session_auto_compact(&mut self, key: &SessionKey, on: bool, cx: &mut Context<Self>) {
         self.keep.switches.insert(key.encode(), on);
         if let Ok(text) = serde_json::to_string(&self.keep.switches) {
@@ -438,23 +508,49 @@ impl Shell {
         if on {
             self.keep.from_history.remove(key);
             self.start_chain(key, cx);
+            // If `last_turns` held a stale entry (e.g. cold cache before a terminal turn),
+            // let `keep_from_history` try the open session's fresher history too.
+            if !self.keep.chains.contains_key(key) {
+                self.keep.last_turns.remove(key);
+            }
             self.keep_from_history(cx);
         }
         cx.notify();
     }
 
-    /// Why a session kept while away has nothing planned: being away costs too little, no
-    /// turn of it ran from this window yet, or its cache is gone.
+    /// Why a session kept while away has nothing planned right now.
     pub(super) fn compact_wait_reason(&self, key: &SessionKey) -> String {
-        let bet = self.keep.last_turns.get(key).and_then(|(spec, turn)| {
-            let model = turn.model.clone().or_else(|| spec.model.clone())?;
-            pricing::compact_bet(&model, turn.last_usage?.context(), turn.total_usage.cache_write_long > 0)
-        });
+        if self.runs.iter().any(|run| run.key == *key && !run.finished) {
+            return t("autocompact.running").to_owned();
+        }
         if self.keep.let_go.contains(key) {
             return t("autocompact.let_go").to_owned();
         }
+        let mut bet = self.keep.last_turns.get(key).and_then(|(spec, turn)| {
+            let model = turn.model.clone().or_else(|| spec.model.clone())?;
+            pricing::compact_bet(&model, turn.last_usage?.context(), turn.total_usage.cache_write_long > 0)
+        });
+        let mut cache_cold = false;
+        if let Some(open) = self.open.as_ref().filter(|o| o.summary.key == *key) {
+            let model = open.model.clone().or_else(|| open.summary.model.clone());
+            if bet.is_none()
+                && let Some(model) = &model
+                && let Some(context) = open.last_usage.map(|u| u.context()).or_else(|| (open.breakdown.total > 0).then_some(open.breakdown.total))
+            {
+                bet = pricing::compact_bet(model, context, open.usage.cache_write_long > 0);
+            }
+            let last = self.last_ping(key).into_iter().chain(open.last_request_ms).chain(open.last_call_ms).max();
+            if let (Some(model), Some(last)) = (model, last)
+                && matches!(pricing::cache_state(&model, &open.usage, last, now_ms()), Some(CacheState::Cold { .. }))
+            {
+                cache_cold = true;
+            }
+        }
+        if cache_cold {
+            return t("autocompact.cache_gone").to_owned();
+        }
         match bet {
-            Some(bet) if next_step(&bet, self.auto_compact_min_for(key), self.keep.compact, 0, 0.0).is_none() => {
+            Some(bet) if next_step(&bet, self.threshold_for(key), self.keep.compact, 0, 0.0).is_none() => {
                 t("autocompact.not_worth").replace("{usd}", &super::cost_view::money(bet.let_go().max(0.0)))
             }
             Some(_) => t("autocompact.cache_gone").to_owned(),
@@ -465,17 +561,18 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_THRESHOLD, MAX_PINGS, Step, compacts, hit, next_step, pays, session_min};
+    use super::{MAX_PINGS, Step, compacts, hit, next_step, pays, session_threshold};
     use model::Usage;
     use model::pricing::{CompactBet, compact_bet};
 
     #[test]
     fn a_compaction_must_save_the_threshold_and_its_own_cost() {
         let bet = |cold_turn, compact_now, after| CompactBet { cold_turn, compact_now, after, ping: 0.05 };
-        assert!(pays(&bet(1.0, 0.24, 0.15), 0.25), "saves 0.61");
-        assert!(!pays(&bet(0.25, 0.06, 0.11), 0.25), "saves 0.08: not worth a compaction");
-        assert!(!pays(&bet(0.60, 0.30, 0.05), 0.25), "saves 0.25 but no more than it costs");
-        assert!(!pays(&bet(4.0, 0.5, 0.2), 0.0), "off");
+        assert!(pays(&bet(1.0, 0.24, 0.15), Some(0.25)), "saves 0.61");
+        assert!(!pays(&bet(0.25, 0.06, 0.11), Some(0.25)), "saves 0.08: not worth a compaction");
+        assert!(!pays(&bet(0.60, 0.30, 0.05), Some(0.25)), "saves 0.25 but no more than it costs");
+        assert!(pays(&bet(0.25, 0.06, 0.11), Some(0.0)), "explicit session toggle allows any net saving");
+        assert!(!pays(&bet(4.0, 0.5, 0.2), None), "off");
         assert!(compacts("/compact keep the plan") && !compacts("compact the code"));
     }
 
@@ -484,17 +581,19 @@ mod tests {
     fn pings_last_while_they_cost_less_than_giving_up() {
         // Away costs 1.00 more; a compaction 0.30 more; a ping 0.10.
         let bet = CompactBet { cold_turn: 1.10, compact_now: 0.25, after: 0.15, ping: 0.10 };
-        assert_eq!(next_step(&bet, 0.25, true, 0, 0.0), Some(Step::Ping));
-        assert_eq!(next_step(&bet, 0.25, true, 2, 0.20), Some(Step::Ping));
-        assert_eq!(next_step(&bet, 0.25, true, 3, 0.30), Some(Step::Compact), "a fourth ping would cost more than the compaction");
+        assert_eq!(next_step(&bet, Some(0.25), true, 0, 0.0), Some(Step::Ping));
+        assert_eq!(next_step(&bet, Some(0.25), true, 2, 0.20), Some(Step::Ping));
+        assert_eq!(next_step(&bet, Some(0.25), true, 3, 0.30), Some(Step::Compact), "a fourth ping would cost more than the compaction");
         // Without compactions the pings go on up to what letting go costs.
-        assert_eq!(next_step(&bet, 0.25, false, 3, 0.30), Some(Step::Ping));
-        assert_eq!(next_step(&bet, 0.25, false, 9, 0.95), None, "then the cache goes");
-        assert_eq!(next_step(&bet, 0.25, false, MAX_PINGS, 0.0), None);
-        assert_eq!(next_step(&bet, 0.0, true, 0, 0.0), None, "off");
-        // Being away costs less than the threshold: nothing at all.
+        assert_eq!(next_step(&bet, Some(0.25), false, 3, 0.30), Some(Step::Ping));
+        assert_eq!(next_step(&bet, Some(0.25), false, 9, 0.95), None, "then the cache goes");
+        assert_eq!(next_step(&bet, Some(0.25), false, MAX_PINGS, 0.0), None);
+        assert_eq!(next_step(&bet, None, true, 0, 0.0), None, "off");
+        // Being away costs less than the global threshold: nothing automatically.
         let small = CompactBet { cold_turn: 0.12, compact_now: 0.05, after: 0.04, ping: 0.01 };
-        assert_eq!(next_step(&small, 0.25, true, 0, 0.0), None);
+        assert_eq!(next_step(&small, Some(0.25), true, 0, 0.0), None);
+        // When explicitly turned on for this session, even a small context is kept warm.
+        assert_eq!(next_step(&small, Some(0.0), true, 0, 0.0), Some(Step::Ping));
     }
 
     /// On real prices a big Sonnet context gets a few pings, then a compaction.
@@ -503,7 +602,7 @@ mod tests {
         let bet = compact_bet("claude-sonnet-5-5", 300_000, false).unwrap();
         let mut steps = Vec::new();
         let (mut pings, mut spent) = (0, 0.0);
-        while let Some(step) = next_step(&bet, 0.25, true, pings, spent) {
+        while let Some(step) = next_step(&bet, Some(0.25), true, pings, spent) {
             steps.push(step);
             if step == Step::Compact {
                 break;
@@ -537,10 +636,10 @@ mod tests {
 
     #[test]
     fn a_session_switch_overrides_the_settings() {
-        assert_eq!(session_min(None, 0.5), 0.5);
-        assert_eq!(session_min(None, 0.0), 0.0);
-        assert_eq!(session_min(Some(false), 0.5), 0.0);
-        assert_eq!(session_min(Some(true), 0.5), 0.5);
-        assert_eq!(session_min(Some(true), 0.0), DEFAULT_THRESHOLD);
+        assert_eq!(session_threshold(None, 0.5), Some(0.5));
+        assert_eq!(session_threshold(None, 0.0), None);
+        assert_eq!(session_threshold(Some(false), 0.5), None);
+        assert_eq!(session_threshold(Some(true), 0.5), Some(0.0));
+        assert_eq!(session_threshold(Some(true), 0.0), Some(0.0));
     }
 }

@@ -2,7 +2,9 @@
 //! besides being clicked and dragged. Deleting a folder or a session asks for a second
 //! click.
 
-use library::TreeNodeKind;
+use std::collections::HashMap;
+
+use library::{Folder, FolderId, TreeNodeKind};
 use model::SessionKey;
 use ui_kit::prelude::*;
 use ui_kit::*;
@@ -15,6 +17,10 @@ pub(super) struct ContextMenu {
     row: Row,
     /// "Delete folder" or "Delete session" was clicked once and waits for the second click.
     confirm_delete: bool,
+    /// The group-picker submenu for a session row is open.
+    group_open: bool,
+    /// Name for a brand-new group typed directly inside the group picker.
+    new_group: TextField,
 }
 
 /// What a row of the menu does.
@@ -30,9 +36,27 @@ enum MenuAction {
     Transfer,
     Export,
     DeleteSession,
+    /// Opens the group-picker submenu for a session.
+    OpenGroups,
     /// A harness group: run the harness's update, or ask for versions again.
     UpdateHarness,
     CheckVersions,
+}
+
+/// Flattens `folders` in display order (`position`, then name) with tree depth and session count.
+pub(super) fn ordered_group_rows(folders: &[Folder], counts: &HashMap<FolderId, usize>) -> Vec<(Folder, usize, usize)> {
+    fn walk(parent: Option<FolderId>, depth: usize, folders: &[Folder], counts: &HashMap<FolderId, usize>, out: &mut Vec<(Folder, usize, usize)>) {
+        let mut level: Vec<&Folder> = folders.iter().filter(|f| f.parent == parent).collect();
+        level.sort_by(|a, b| a.position.total_cmp(&b.position).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        for folder in level {
+            let count = counts.get(&folder.id).copied().unwrap_or(0);
+            out.push((folder.clone(), depth, count));
+            walk(Some(folder.id), depth + 1, folders, counts, out);
+        }
+    }
+    let mut out = Vec::with_capacity(folders.len());
+    walk(None, 0, folders, counts, &mut out);
+    out
 }
 
 impl Shell {
@@ -41,13 +65,81 @@ impl Shell {
         if matches!(row.kind, TreeNodeKind::More(..)) || (matches!(row.kind, TreeNodeKind::Group(_)) && row.harness.is_none()) {
             return;
         }
-        self.context_menu = Some(ContextMenu { position, row, confirm_delete: false });
+        self.context_menu = Some(ContextMenu {
+            position,
+            row,
+            confirm_delete: false,
+            group_open: false,
+            new_group: TextField::from_text(""),
+        });
         cx.notify();
+    }
+
+    /// Moves a session into `folder` (or removes it from its current group when `folder` is `None`).
+    /// Unpins the session when adding to a group so it immediately appears inside the group card.
+    fn assign_session_group(&mut self, key: &SessionKey, folder: Option<FolderId>, cx: &mut Context<Self>) {
+        if folder.is_some() && self.placements.get(key).is_some_and(|p| p.pinned) {
+            let _ = self.lib().set_pinned(key, false);
+        }
+        let position = if folder.is_some() { -(super::now_ms() as f64) } else { 0. };
+        let _ = self.lib().move_session(key, folder, position);
+        if let Some(folder_id) = folder {
+            let _ = self.lib().set_folder_collapsed(folder_id, false);
+        }
+        self.reload(cx);
+    }
+
+    fn create_group_for_session(&mut self, key: &SessionKey, name: &str, cx: &mut Context<Self>) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let created = self.lib().create_folder(None, name);
+        if let Ok(folder_id) = created {
+            self.context_menu = None;
+            self.assign_session_group(key, Some(folder_id), cx);
+            self.status = Some(format!("{}: {name}", t("menu.moved_to_group")));
+            cx.notify();
+        }
+    }
+
+    fn context_group_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.context_menu = None;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "enter" => {
+                if let Some(menu) = &self.context_menu
+                    && let TreeNodeKind::Session(key) = &menu.row.kind
+                {
+                    let key = key.clone();
+                    let name = menu.new_group.text.clone();
+                    self.create_group_for_session(&key, &name, cx);
+                }
+                cx.stop_propagation();
+            }
+            _ => {
+                if let Some(menu) = &mut self.context_menu
+                    && menu.new_group.key_with_clipboard(event, false, cx)
+                {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+        }
     }
 
     fn menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = &mut self.context_menu else { return };
         let row = menu.row.clone();
+        if matches!(action, MenuAction::OpenGroups) {
+            menu.group_open = true;
+            self.context_group_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         if matches!(action, MenuAction::DeleteFolder | MenuAction::DeleteSession) && !menu.confirm_delete {
             menu.confirm_delete = true;
             cx.notify();
@@ -77,10 +169,7 @@ impl Shell {
                 let _ = self.lib().rename_session(key, None);
                 self.reload(cx);
             }
-            (MenuAction::MoveOut, TreeNodeKind::Session(key)) => {
-                let _ = self.lib().move_session(key, None, 0.);
-                self.reload(cx);
-            }
+            (MenuAction::MoveOut, TreeNodeKind::Session(key)) => self.assign_session_group(key, None, cx),
             (MenuAction::CopyId, TreeNodeKind::Session(key)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(key.id.clone()));
                 self.status = Some(format!("{}: {}", t("code.copied"), key.id));
@@ -220,10 +309,214 @@ impl Shell {
         }
     }
 
-    pub(super) fn render_context_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_group_submenu(&self, key: SessionKey, current_folder: Option<FolderId>, new_group: &TextField, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.global::<Theme>();
+        let mut counts: HashMap<FolderId, usize> = HashMap::new();
+        for summary in &self.summaries {
+            if let Some(placement) = self.placements.get(&summary.key)
+                && !placement.pinned
+                && !placement.hidden
+                && let Some(folder_id) = placement.folder
+            {
+                *counts.entry(folder_id).or_default() += 1;
+            }
+        }
+        let rows = ordered_group_rows(&self.folders, &counts);
+        let focused = self.context_group_focus.is_focused(window);
+        let typed = !new_group.text.trim().is_empty();
+        let draft_name = new_group.text.clone();
+        let key_for_submit = key.clone();
+        let key_for_add = key.clone();
+        let input_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .mb(px(4.))
+            .child(
+                div()
+                    .id("context-new-group")
+                    .track_focus(&self.context_group_focus)
+                    .on_key_down(cx.listener(Self::context_group_key))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.context_group_focus.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .bg(theme.editor_bg)
+                    .border_1()
+                    .border_color(if focused { theme.accent } else { theme.border })
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .when(new_group.text.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .whitespace_nowrap()
+                                        .text_size(px(12.))
+                                        .text_color(theme.text_muted)
+                                        .child(t("menu.new_group_placeholder")),
+                                )
+                            })
+                            .when(!new_group.text.is_empty() || focused, |this| {
+                                this.children(text_field_children(
+                                    new_group,
+                                    theme.text,
+                                    theme.text,
+                                    super::text_selection(&theme),
+                                    theme.caret,
+                                    14.,
+                                    focused,
+                                ))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("context-new-group-add")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.))
+                    .rounded(px(6.))
+                    .when(typed, |this| {
+                        this.bg(theme.accent)
+                            .text_color(theme.over_accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.create_group_for_session(&key_for_submit, &draft_name, cx);
+                            }))
+                    })
+                    .when(!typed, |this| {
+                        this.text_color(theme.text_muted)
+                            .hover(|style| style.bg(theme.selection_hover))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.context_group_focus.focus(window, cx);
+                                cx.notify();
+                            }))
+                    })
+                    .child("+"),
+            );
+        let group_list = if rows.is_empty() {
+            div()
+                .px(px(8.))
+                .py(px(6.))
+                .text_size(px(11.5))
+                .text_color(theme.text_muted)
+                .child(t("menu.no_groups_yet"))
+                .into_any_element()
+        } else {
+            div()
+                .id("context-group-list")
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .children(rows.into_iter().enumerate().map(|(ix, (folder, depth, count))| {
+                    let chosen = current_folder == Some(folder.id);
+                    let target_key = key_for_add.clone();
+                    let folder_id = folder.id;
+                    let folder_name = folder.name.clone();
+                    div()
+                        .id(("context-group-item", ix))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .h(px(28.))
+                        .pl(px(8. + depth as f32 * 12.))
+                        .pr(px(8.))
+                        .rounded(px(6.))
+                        .when(chosen, |this| this.bg(theme.selection).text_color(theme.text))
+                        .when(!chosen, |this| this.text_color(theme.text_secondary).hover(|style| style.bg(theme.selection_hover)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .flex_1()
+                                .min_w_0()
+                                .child(icon_sized("general/folder", 13., &theme))
+                                .child(div().min_w_0().truncate().child(folder.name)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.))
+                                .text_color(theme.text_muted)
+                                .child(count.to_string())
+                                .when(chosen, |this| this.child(icon_sized("general/check", 12., &theme))),
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.context_menu = None;
+                            this.assign_session_group(&target_key, Some(folder_id), cx);
+                            this.status = Some(format!("{}: {folder_name}", t("menu.moved_to_group")));
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        };
+        let remove_row = current_folder.map(|_| {
+            let remove_key = key;
+            div()
+                .mt(px(4.))
+                .pt(px(4.))
+                .border_t_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .id("context-group-remove")
+                        .flex()
+                        .items_center()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .text_color(theme.text_secondary)
+                        .hover(|style| style.bg(theme.selection_hover))
+                        .child(t("menu.move_out"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.context_menu = None;
+                            this.assign_session_group(&remove_key, None, cx);
+                            cx.notify();
+                        })),
+                )
+        });
+        div()
+            .id("context-group-menu")
+            .w(px(230.))
+            .p(px(6.))
+            .rounded(px(9.))
+            .bg(theme.popup_bg)
+            .border_1()
+            .border_color(theme.popup_border)
+            .shadow(popup_shadow(&theme))
+            .text_size(px(12.5))
+            .occlude()
+            .child(input_row)
+            .child(div().border_t_1().border_color(theme.border).pt(px(4.)).child(group_list))
+            .children(remove_row)
+            .into_any_element()
+    }
+
+    pub(super) fn render_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = *cx.global::<Theme>();
         let menu = self.context_menu.as_ref()?;
         let mut entries: Vec<(MenuAction, &'static str, bool)> = Vec::new();
+        let mut session_group: Option<(SessionKey, Option<FolderId>)> = None;
         match &menu.row.kind {
             TreeNodeKind::Folder(_) => {
                 entries.push((MenuAction::Rename, t("menu.rename"), false));
@@ -233,13 +526,16 @@ impl Shell {
             }
             TreeNodeKind::Session(key) => {
                 let placement = self.placements.get(key).cloned().unwrap_or_default();
+                let current_folder = placement.folder.filter(|id| self.folders.iter().any(|f| f.id == *id));
+                session_group = Some((key.clone(), current_folder));
                 entries.push((MenuAction::TogglePin, if placement.pinned { t("menu.unpin") } else { t("menu.pin") }, false));
+                entries.push((MenuAction::OpenGroups, t("menu.add_to_group"), false));
+                if current_folder.is_some() {
+                    entries.push((MenuAction::MoveOut, t("menu.move_out"), false));
+                }
                 entries.push((MenuAction::Rename, t("menu.rename"), false));
                 if placement.title.is_some() {
                     entries.push((MenuAction::ResetName, t("menu.reset_name"), false));
-                }
-                if placement.folder.is_some() {
-                    entries.push((MenuAction::MoveOut, t("menu.move_out"), false));
                 }
                 entries.push((MenuAction::CopyId, t("menu.copy_id"), false));
                 entries.push((MenuAction::Transfer, t("menu.transfer"), false));
@@ -263,9 +559,12 @@ impl Shell {
             TreeNodeKind::More(..) => return None,
         }
         let confirm = menu.confirm_delete;
+        let group_open = menu.group_open;
+        let position = menu.position;
+        let submenu = session_group.filter(|_| group_open).map(|(key, folder)| self.render_group_submenu(key, folder, &menu.new_group, window, cx));
         let list = div()
             .id("context-menu")
-            .min_w(px(190.))
+            .min_w(px(195.))
             .p(px(4.))
             .rounded(px(9.))
             .bg(theme.popup_bg)
@@ -274,24 +573,46 @@ impl Shell {
             .shadow(popup_shadow(&theme))
             .text_size(px(12.5))
             .occlude()
-            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                this.context_menu = None;
-                cx.notify();
-            }))
             .children(entries.into_iter().enumerate().map(|(ix, (action, label, danger))| {
+                let is_groups = matches!(action, MenuAction::OpenGroups);
                 div()
                     .id(("context-entry", ix))
                     .flex()
                     .items_center()
+                    .justify_between()
+                    .gap(px(8.))
                     .h(px(28.))
                     .px(px(10.))
                     .rounded(px(6.))
                     .when(danger && confirm, |this| this.bg(theme.error).text_color(theme.over_accent))
                     .when(danger && !confirm, |this| this.text_color(theme.error))
+                    .when(is_groups && group_open, |this| this.bg(theme.selection_hover))
                     .when(!(danger && confirm), |this| this.hover(|style| style.bg(theme.selection_hover)))
+                    .when(is_groups, |this| {
+                        this.on_hover(cx.listener(|this, &hovered, _, cx| {
+                            if hovered
+                                && let Some(menu) = &mut this.context_menu
+                                && !menu.group_open
+                            {
+                                menu.group_open = true;
+                                cx.notify();
+                            }
+                        }))
+                    })
                     .child(label)
+                    .when(is_groups, |this| this.child(icon_sized("general/chevronRight", 12., &theme)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.menu_action(action, window, cx)))
             }));
-        Some(deferred(anchored().position(menu.position).snap_to_window_with_margin(px(8.)).child(list)).with_priority(2).into_any_element())
+        let wrapper = div()
+            .flex()
+            .items_start()
+            .gap(px(4.))
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.context_menu = None;
+                cx.notify();
+            }))
+            .child(list)
+            .children(submenu);
+        Some(deferred(anchored().position(position).snap_to_window_with_margin(px(8.)).child(wrapper)).with_priority(2).into_any_element())
     }
 }

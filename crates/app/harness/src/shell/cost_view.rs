@@ -36,6 +36,18 @@ fn duration(ms: i64) -> String {
     }
 }
 
+/// Exact countdown with seconds while under an hour, so the keep-warm timer ticks live.
+fn countdown(ms: i64) -> String {
+    let secs = (ms / 1000).max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        duration(ms)
+    }
+}
+
 impl Shell {
     pub(super) fn render_cost(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
@@ -120,7 +132,7 @@ impl Shell {
         let state = last_call.and_then(|last| pricing::cache_state(&model, &total_usage, last, now_ms()));
         let (cache_text, cache_color, warm) = match state {
             Some(CacheState::Warm { left_ms, ttl_ms }) => (
-                format!("● {} · {} {} ({})", t("cache.warm"), duration(left_ms), t("cache.left"), duration(ttl_ms)),
+                format!("● {} · {} {} ({})", t("cache.warm"), countdown(left_ms), t("cache.left"), duration(ttl_ms)),
                 Some(theme.success),
                 Some(true),
             ),
@@ -137,7 +149,7 @@ impl Shell {
         // the cache goes, and what is planned.
         let key = open.summary.key.clone();
         if key.harness == model::HarnessKind::Claude && !key.id.is_empty() && warm.is_some() {
-            let on = self.auto_compact_min_for(&key) > 0.0;
+            let on = self.keep_enabled(&key);
             let toggled = key.clone();
             rows.push(
                 checkbox_row("auto-compact-session", t("settings.auto_compact"), on, &theme)
@@ -146,20 +158,24 @@ impl Shell {
                     .into_any_element(),
             );
             if on {
-                match self.planned_compact(&key) {
-                    Some(planned) => {
-                        let left = (planned.starts_ms - now_ms()).max(0);
-                        let chain = &planned.chain;
-                        let mut text = match planned.step {
-                            super::auto_compact::Step::Ping => t("autocompact.ping").replace("{time}", &duration(left)),
-                            super::auto_compact::Step::Compact => t("autocompact.plan").replace("{time}", &duration(left)).replace("{usd}", &money(chain.bet.saving())),
-                        };
-                        if chain.pings > 0 {
-                            text.push_str(&t("autocompact.so_far").replace("{n}", &chain.pings.to_string()).replace("{usd}", &money(chain.spent)));
+                if self.is_pinging(&key) {
+                    rows.push(row(t("autocompact.label"), t("autocompact.pinging").to_owned(), Some(theme.accent)).into_any_element());
+                } else {
+                    match self.planned_compact(&key) {
+                        Some(planned) => {
+                            let left = (planned.starts_ms - now_ms()).max(0);
+                            let chain = &planned.chain;
+                            let mut text = match planned.step {
+                                super::auto_compact::Step::Ping => t("autocompact.ping").replace("{time}", &countdown(left)),
+                                super::auto_compact::Step::Compact => t("autocompact.plan").replace("{time}", &countdown(left)).replace("{usd}", &money(chain.bet.saving())),
+                            };
+                            if chain.pings > 0 {
+                                text.push_str(&t("autocompact.so_far").replace("{n}", &chain.pings.to_string()).replace("{usd}", &money(chain.spent)));
+                            }
+                            rows.push(row(t("autocompact.label"), text, Some(theme.accent)).into_any_element());
                         }
-                        rows.push(row(t("autocompact.label"), text, Some(theme.accent)).into_any_element());
+                        None => rows.push(div().pl(px(22.)).text_size(px(11.)).text_color(theme.text_muted).child(self.compact_wait_reason(&key)).into_any_element()),
                     }
-                    None => rows.push(div().pl(px(22.)).text_size(px(11.)).text_color(theme.text_muted).child(self.compact_wait_reason(&key)).into_any_element()),
                 }
             }
         }
@@ -196,9 +212,11 @@ impl Shell {
                 }
             }
         }
-        if state.is_some_and(|s| matches!(s, CacheState::Warm { .. })) {
-            // The timer moves; look again in a while.
-            self.repaint_after(std::time::Duration::from_secs(20), cx);
+        let active_keep = self.planned_compact(&key).is_some() || self.is_pinging(&key);
+        if active_keep || matches!(state, Some(CacheState::Warm { left_ms, .. }) if left_ms < 60_000) {
+            self.repaint_after(std::time::Duration::from_secs(1), cx);
+        } else if state.is_some_and(|s| matches!(s, CacheState::Warm { .. })) {
+            self.repaint_after(std::time::Duration::from_secs(10), cx);
         }
 
         let body = section_body().child(headline).child(div().flex().flex_col().gap(px(6.)).children(rows));

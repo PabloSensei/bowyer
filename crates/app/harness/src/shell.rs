@@ -117,6 +117,10 @@ enum Side {
     Right,
 }
 const TREE_ROW: f32 = 30.;
+const TREE_HEAD: f32 = 36.;
+const TREE_TAIL_PAD: f32 = 4.;
+const TREE_CARD_GAP_TOP: f32 = 5.;
+const TREE_CARD_GAP_BOTTOM: f32 = 7.;
 /// A search result: the session and the words that matched under it.
 const SEARCH_ROW: f32 = 46.;
 /// The width of the stripe a folded side pane leaves.
@@ -434,10 +438,13 @@ struct Row {
     turn: Option<model::TurnState>,
     /// Where the + of a project row starts a new session.
     start: Option<library::SessionStart>,
+    /// Short name of the session's project folder, shown when sessions from different projects
+    /// share a custom group card.
+    project: Option<SharedString>,
     /// The environment and harness of a harness group: its version and updates.
     harness: Option<(model::EnvId, HarnessKind)>,
     /// Inside the card of a group of the tree's first level (an environment, the pinned
-    /// sessions): whether the row opens it and whether it closes it.
+    /// sessions, or a user-named group): whether the row opens it and whether it closes it.
     block: Option<Block>,
     /// The group of recent sessions or one of its rows: a copy of a session that is in its
     /// place in the tree too, so nothing is dropped there.
@@ -450,20 +457,23 @@ struct Block {
     tail: bool,
     /// The card is one environment: its rows need not name the host.
     by_env: bool,
+    /// User-defined named group of sessions across harnesses and projects.
+    custom: bool,
 }
 
-/// Puts the rows under each group of the first level into a card of their own, so the
-/// machines (or the harnesses, by another grouping) stand apart.
+/// Puts the rows under each group or custom folder of the first level into a card of their own,
+/// so the machines, harnesses and user groups stand apart.
 fn mark_blocks(rows: &mut [Row]) {
-    let (mut open, mut by_env) = (false, false);
+    let (mut open, mut by_env, mut custom) = (false, false, false);
     for ix in 0..rows.len() {
         let top = rows[ix].depth == 0;
         if top {
-            open = matches!(rows[ix].kind, TreeNodeKind::Group(_));
+            open = matches!(rows[ix].kind, TreeNodeKind::Group(_) | TreeNodeKind::Folder(_));
             by_env = matches!(&rows[ix].kind, TreeNodeKind::Group(id) if id == model::EnvId::LOCAL || id.starts_with("ssh:"));
+            custom = matches!(rows[ix].kind, TreeNodeKind::Folder(_));
         }
         let tail = rows.get(ix + 1).is_none_or(|next| next.depth == 0);
-        rows[ix].block = open.then_some(Block { head: top, tail, by_env });
+        rows[ix].block = open.then_some(Block { head: top, tail, by_env, custom });
     }
 }
 
@@ -926,7 +936,7 @@ pub struct Shell {
     /// The prompt caches of sessions kept while the user is away.
     keep: auto_compact::Keep,
     rows: Vec<Row>,
-    tree_scroll: UniformListScrollHandle,
+    tree_scroll: ListState,
     scanning: usize,
     /// Scans that failed, by environment and harness: the error and when to try again. A
     /// host that dropped comes back by itself, and its error goes once a scan answers.
@@ -948,6 +958,7 @@ pub struct Shell {
     renaming: Option<(RenameTarget, TextField)>,
     rename_focus: FocusHandle,
     rename_scroll: ScrollHandle,
+    context_group_focus: FocusHandle,
     /// The dialog of a new session, when open.
     new_session: Option<new_session::NewSession>,
     /// The dialog for transferring a session to another harness or model, when open.
@@ -1254,7 +1265,7 @@ impl Shell {
             recent_count,
             keep,
             rows: Vec::new(),
-            tree_scroll: UniformListScrollHandle::new(),
+            tree_scroll: ListState::new(0, ListAlignment::Top, px(600.)).with_uniform_item_height(px(TREE_ROW)),
             scanning: 0,
             scan_failures: HashMap::new(),
             scans_running: HashSet::new(),
@@ -1267,6 +1278,7 @@ impl Shell {
             renaming: None,
             rename_focus: cx.focus_handle(),
             rename_scroll: ScrollHandle::new(),
+            context_group_focus: cx.focus_handle(),
             new_session: None,
             transfer: None,
             selected: None,
@@ -1585,6 +1597,8 @@ impl Shell {
     }
 
     fn rebuild_rows(&mut self) {
+        let top = self.tree_scroll.logical_scroll_top();
+        let searching = self.hits.is_some();
         if let Some(hits) = &self.hits {
             self.rows = hits
                 .iter()
@@ -1603,65 +1617,78 @@ impl Shell {
                         updated_ms: summary.updated_ms,
                         turn: summary.turn,
                         start: None,
+                        project: summary
+                            .cwd
+                            .as_deref()
+                            .map(|cwd| library::project_label(library::project_root(cwd).0))
+                            .filter(|name| !name.is_empty())
+                            .map(SharedString::from),
                         harness: None,
                         block: None,
                         recent: false,
                     })
                 })
                 .collect();
-            return;
-        }
-        // The same sessions the tree hangs under their parents: a session started by another
-        // is not among the recent ones either.
-        let linked = library::link_started(&self.summaries, &self.started);
-        let mut tree = build_tree(&linked, &self.folders, &self.placements, self.sort, self.grouping, &self.collapsed, &self.show_all);
-        // The sessions at work last, under the pinned ones.
-        if let Some(recent) = library::recent_group(&linked, &self.placements, self.recent_count, &self.collapsed) {
-            let at = usize::from(tree.first().is_some_and(|node| node.kind == TreeNodeKind::Group(library::PINNED_GROUP.to_owned())));
-            tree.insert(at, recent);
-        }
-        let mut in_recent = false;
-        let turns: HashMap<&SessionKey, model::TurnState> =
-            self.summaries.iter().filter_map(|s| s.turn.map(|turn| (&s.key, turn))).collect();
-        self.rows = flatten_visible(&tree)
-            .into_iter()
-            .map(|(depth, node): (usize, &TreeNode)| Row {
-                recent: {
-                    if depth == 0 {
-                        in_recent = node.kind == TreeNodeKind::Group(library::RECENT_GROUP.to_owned());
+        } else {
+            // The same sessions the tree hangs under their parents: a session started by another
+            // is not among the recent ones either.
+            let linked = library::link_started(&self.summaries, &self.started);
+            let mut tree = build_tree(&linked, &self.folders, &self.placements, self.sort, self.grouping, &self.collapsed, &self.show_all);
+            // The sessions at work last, under the pinned ones.
+            if let Some(recent) = library::recent_group(&linked, &self.placements, self.recent_count, &self.collapsed) {
+                let at = usize::from(tree.first().is_some_and(|node| node.kind == TreeNodeKind::Group(library::PINNED_GROUP.to_owned())));
+                tree.insert(at, recent);
+            }
+            let mut in_recent = false;
+            let by_key: HashMap<&SessionKey, &SessionSummary> = self.summaries.iter().map(|s| (&s.key, s)).collect();
+            self.rows = flatten_visible(&tree)
+                .into_iter()
+                .map(|(depth, node): (usize, &TreeNode)| {
+                    let summary = match &node.kind {
+                        TreeNodeKind::Session(key) => by_key.get(key).copied(),
+                        _ => None,
+                    };
+                    Row {
+                        recent: {
+                            if depth == 0 {
+                                in_recent = node.kind == TreeNodeKind::Group(library::RECENT_GROUP.to_owned());
+                            }
+                            in_recent
+                        },
+                        depth,
+                        kind: node.kind.clone(),
+                        label: match &node.kind {
+                            TreeNodeKind::More(_, hidden) => t("tree.show_more").replace("{n}", &hidden.to_string()).into(),
+                            TreeNodeKind::Session(key) if self.placements.get(key).and_then(|p| p.title.as_ref()).is_none() => {
+                                summary.and_then(picture_title).unwrap_or_else(|| node.label.clone()).into()
+                            }
+                            _ => group_label_key(node).map(|key| t(key).to_owned()).unwrap_or_else(|| node.label.clone()).into(),
+                        },
+                        detail: node.detail.clone().map(Into::into),
+                        collapsed: node.collapsed,
+                        expandable: !node.children.is_empty() || matches!(node.kind, TreeNodeKind::Folder(_)),
+                        pinned: node.pinned,
+                        count: node.session_count(),
+                        updated_ms: node.updated_ms,
+                        turn: summary.and_then(|s| s.turn),
+                        // Only a harness the window can run takes a new session from the tree.
+                        start: node.start.clone().filter(|start| can_run_live(&start.harness)),
+                        project: summary
+                            .and_then(|s| s.cwd.as_deref())
+                            .map(|cwd| library::project_label(library::project_root(cwd).0))
+                            .filter(|name| !name.is_empty())
+                            .map(SharedString::from),
+                        harness: node.harness.clone(),
+                        block: None,
                     }
-                    in_recent
-                },
-                depth,
-                kind: node.kind.clone(),
-                label: match &node.kind {
-                    TreeNodeKind::More(_, hidden) => t("tree.show_more").replace("{n}", &hidden.to_string()).into(),
-                    TreeNodeKind::Session(key) if self.placements.get(key).and_then(|p| p.title.as_ref()).is_none() => self
-                        .summaries
-                        .iter()
-                        .find(|summary| &summary.key == key)
-                        .and_then(picture_title)
-                        .unwrap_or_else(|| node.label.clone())
-                        .into(),
-                    _ => group_label_key(node).map(|key| t(key).to_owned()).unwrap_or_else(|| node.label.clone()).into(),
-                },
-                detail: node.detail.clone().map(Into::into),
-                collapsed: node.collapsed,
-                expandable: !node.children.is_empty() || matches!(node.kind, TreeNodeKind::Folder(_)),
-                pinned: node.pinned,
-                count: node.session_count(),
-                updated_ms: node.updated_ms,
-                turn: match &node.kind {
-                    TreeNodeKind::Session(key) => turns.get(key).copied(),
-                    _ => None,
-                },
-                // Only a harness the window can run takes a new session from the tree.
-                start: node.start.clone().filter(|start| can_run_live(&start.harness)),
-                harness: node.harness.clone(),
-                block: None,
-            })
-            .collect();
-        mark_blocks(&mut self.rows);
+                })
+                .collect();
+            mark_blocks(&mut self.rows);
+        }
+        self.tree_scroll.reset_with_uniform_height(self.rows.len(), px(TREE_ROW));
+        if !searching && !self.rows.is_empty() && top.item_ix < self.rows.len() {
+            self.tree_scroll.scroll_to(top);
+        }
     }
 
     /// Closes every folder, group and opened session; opens the folders and groups again when
@@ -1754,7 +1781,7 @@ impl Shell {
         let Some(key) = self.selected.clone() else { return };
         self.reveal_in_tree(&key);
         if let Some(ix) = self.tree_row_of(&key) {
-            self.tree_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+            self.tree_scroll.scroll_to_reveal_item(ix);
         }
     }
 
@@ -3081,6 +3108,12 @@ impl Shell {
             return;
         }
         if self.transfer.as_ref().is_some_and(|d| d.has_key_focus(window)) { return; }
+        if stroke.key == "escape" && self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         // The project menu keeps Escape before anything else takes it: a turn at work would
         // otherwise stop, and the menu would stay open.
         if stroke.key == "escape" && self.project_menu && self.settings.is_none() && self.viewer.is_none() && self.mission.is_none() {
@@ -3470,7 +3503,7 @@ impl Shell {
         }
         self.rebuild_rows();
         if let Some(ix) = self.tree_row_of(&key) {
-            self.tree_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+            self.tree_scroll.scroll_to_reveal_item(ix);
         }
         cx.notify();
     }
@@ -3765,10 +3798,9 @@ impl Shell {
             );
 
         let rows = self.rows.len();
-        let tree = uniform_list("tree", rows, cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-            range.map(|ix| this.render_row(ix, window, cx)).collect::<Vec<_>>()
+        let tree = list(self.tree_scroll.clone(), cx.processor(|this, ix: usize, window, cx| {
+            this.render_row(ix, window, cx)
         }))
-        .track_scroll(&self.tree_scroll)
         .size_full();
 
         let count = self.summaries.len();
@@ -3904,7 +3936,7 @@ impl Shell {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px(px(6.))
+                    .px(px(2.))
                     .children(empty)
                     .child(scrollable("tree-scroll", &self.tree_scroll, tree, &theme, window, cx).size_full()),
             )
@@ -4001,11 +4033,18 @@ impl Shell {
         });
 
         let (lead, trailing, drag): (AnyElement, AnyElement, Option<DragItem>) = match &row.kind {
-            TreeNodeKind::Folder(id) => (
-                icon("general/folder", &theme).into_any_element(),
-                div().text_color(theme.text_muted).text_size(px(11.)).child(row.count.to_string()).into_any_element(),
-                Some(DragItem::Folder(*id, row.label.clone())),
-            ),
+            TreeNodeKind::Folder(id) => {
+                let head = row.block.is_some_and(|block| block.head);
+                let count = div()
+                    .text_size(px(11.))
+                    .text_color(if head { theme.accent } else { theme.text_muted })
+                    .child(row.count.to_string());
+                (
+                    icon_sized("general/folder", if head { 14. } else { 13. }, &theme).into_any_element(),
+                    if head { count.px(px(6.)).rounded(px(8.)).bg(theme.accent.opacity(0.16)) } else { count }.into_any_element(),
+                    Some(DragItem::Folder(*id, row.label.clone())),
+                )
+            }
             TreeNodeKind::Group(id) => {
                 let head = row.block.is_some_and(|block| block.head);
                 // A harness row shows its version there, and an arrow when a newer one is out.
@@ -4096,6 +4135,19 @@ impl Shell {
                         .gap(px(4.))
                         .text_color(theme.text_muted)
                         .text_size(px(11.))
+                        .when_some(row.project.clone().filter(|_| row.block.is_some_and(|block| block.custom)), |this, project| {
+                            this.child(
+                                div()
+                                    .max_w(px(72.))
+                                    .truncate()
+                                    .px(px(4.))
+                                    .rounded(px(4.))
+                                    .bg(theme.hover)
+                                    .text_color(theme.text_muted)
+                                    .text_size(px(10.5))
+                                    .child(project),
+                            )
+                        })
                         .when(!key.env.is_local() && !row.block.is_some_and(|block| block.by_env), |this| this.child(key.env.ssh_host().unwrap_or("").to_owned()))
                         .when(key.harness == HarnessKind::Claude && self.pays_by_key(&key.env), |this| {
                             this.child(
@@ -4149,10 +4201,16 @@ impl Shell {
             .items_center()
             .gap(px(6.))
             .w_full()
-            .pl(px(6. + row.depth as f32 * 14.))
+            .pl(px(if is_head { 10. } else { 8. } + row.depth as f32 * 14.))
             // Room for the scrollbar, which widens over the right edge under the mouse.
-            .pr(px(TREE_ROW_END))
-            .rounded(px(6.))
+            .pr(px(if block.is_some() { 10. } else { TREE_ROW_END }))
+            .rounded(px(if block.is_some_and(|block| block.head && block.tail) {
+                10.
+            } else if is_head {
+                9.
+            } else {
+                6.
+            }))
             .text_size(px(if is_group && !is_head { 12. } else { 13. }))
             .when(is_group && !is_head, |this| this.text_color(theme.text_secondary).font_weight(FontWeight::MEDIUM))
             .when(is_head, |this| this.text_color(theme.text).font_weight(FontWeight::SEMIBOLD))
@@ -4211,30 +4269,54 @@ impl Shell {
             });
         }
         let Some(block) = block else { return element.into_any_element() };
-        // A slice of the card: the head rounds its top, the last row its bottom, and a little
-        // room stays between one card and the next.
-        let card = theme.text.opacity(if theme.dark { 0.035 } else { 0.025 });
-        let head_bg = theme.text.opacity(if theme.dark { 0.06 } else { 0.045 });
+        // A slice of the card: the head rounds its top, the last row its bottom, and generous
+        // spacing outside keeps collapsed cards from looking flat while overflow clipping keeps
+        // card drop shadows continuous without seams between rows.
+        let (head_bg, card, border) = if block.custom {
+            (
+                theme.accent.opacity(if theme.dark { 0.14 } else { 0.10 }),
+                theme.accent.opacity(if theme.dark { 0.05 } else { 0.035 }),
+                theme.accent.opacity(if theme.dark { 0.34 } else { 0.28 }),
+            )
+        } else {
+            (
+                theme.text.opacity(if theme.dark { 0.065 } else { 0.045 }),
+                theme.text.opacity(if theme.dark { 0.035 } else { 0.025 }),
+                theme.border,
+            )
+        };
+        let card_h = if block.head {
+            TREE_HEAD
+        } else if block.tail {
+            TREE_ROW + TREE_TAIL_PAD
+        } else {
+            TREE_ROW
+        };
         div()
-            .h(px(TREE_ROW))
             .w_full()
             .flex()
             .flex_col()
-            .pr(px(TREE_CARD_END))
-            .when(block.head, |this| this.pt(px(4.)))
-            .when(block.tail, |this| this.pb(px(4.)))
+            .overflow_hidden()
+            .pl(px(5.))
+            .pr(px(5. + TREE_CARD_END))
+            .when(block.head, |this| this.pt(px(TREE_CARD_GAP_TOP)))
+            .when(block.tail, |this| this.pb(px(TREE_CARD_GAP_BOTTOM)))
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .h(px(card_h))
+                    .w_full()
                     .flex()
+                    .flex_col()
                     .bg(if block.head { head_bg } else { card })
                     .border_l_1()
                     .border_r_1()
-                    .border_color(theme.border)
-                    .when(block.head, |this| this.border_t_1().rounded_t(px(8.)))
-                    .when(block.tail, |this| this.border_b_1().rounded_b(px(8.)))
-                    .child(element),
+                    .border_color(border)
+                    .when(block.head, |this| this.border_t_1().rounded_t(px(10.)))
+                    .when(block.tail, |this| this.border_b_1().rounded_b(px(10.)))
+                    .when(!block.head && block.tail, |this| this.pb(px(TREE_TAIL_PAD)))
+                    .shadow(tree_card_shadow(block.custom, &theme))
+                    .child(div().flex_1().min_h_0().flex().child(element))
+                    .when(block.head && !block.tail, |this| this.child(div().h(px(1.)).w_full().bg(border.opacity(0.45)))),
             )
             .into_any_element()
     }
@@ -5562,6 +5644,22 @@ fn project_badge(cwd: Option<&str>, theme: &Theme, open: bool) -> Option<Statefu
     )
 }
 
+fn tree_card_shadow(custom: bool, theme: &Theme) -> Vec<BoxShadow> {
+    let alpha = match (custom, theme.dark) {
+        (true, false) => 0.08,
+        (true, true) => 0.28,
+        (false, false) => 0.045,
+        (false, true) => 0.20,
+    };
+    vec![BoxShadow {
+        color: hsla(0., 0., 0., alpha),
+        offset: point(px(0.), px(2.)),
+        blur_radius: px(if custom { 7. } else { 5. }),
+        spread_radius: px(0.),
+        inset: false,
+    }]
+}
+
 /// The space at the end of a tree row: the counts and times stay clear of the scrollbar.
 const TREE_ROW_END: f32 = 18.;
 
@@ -6451,7 +6549,7 @@ impl Render for Shell {
             self.notify_attention(key, call);
         }
         let viewer = self.render_viewer(window, cx);
-        let context_menu = self.render_context_menu(cx);
+        let context_menu = self.render_context_menu(window, cx);
         let selection_bubble = self.render_selection_bubble(cx);
         let path_menu = self.render_path_menu(cx);
         let left_handle = self.render_handle(Side::Left, cx);
@@ -7078,5 +7176,73 @@ mod token_tests {
         assert_eq!(share_text(0.004), "0.4%");
         assert_eq!(share_text(0.0001), "<0.1%");
         assert_eq!(share_text(1.0), "100%");
+    }
+}
+
+#[cfg(test)]
+mod group_card_tests {
+    use std::collections::HashMap;
+
+    use library::{Folder, TreeNodeKind};
+    use model::{EnvId, HarnessKind, SessionKey};
+
+    use super::{Block, Row, context_menu::ordered_group_rows, mark_blocks};
+
+    fn row(depth: usize, kind: TreeNodeKind) -> Row {
+        Row {
+            depth,
+            kind,
+            label: "item".into(),
+            detail: None,
+            collapsed: false,
+            expandable: false,
+            pinned: false,
+            count: 0,
+            updated_ms: 0,
+            turn: None,
+            start: None,
+            project: None,
+            harness: None,
+            block: None,
+            recent: false,
+        }
+    }
+
+    fn key(harness: HarnessKind, id: &str) -> SessionKey {
+        SessionKey { env: EnvId::local(), harness, id: id.into() }
+    }
+
+    #[test]
+    fn custom_groups_get_their_own_accented_cards() {
+        let mut rows = vec![
+            row(0, TreeNodeKind::Folder(42)),
+            row(1, TreeNodeKind::Session(key(HarnessKind::Claude, "a"))),
+            row(1, TreeNodeKind::Session(key(HarnessKind::OpenCode, "b"))),
+            row(0, TreeNodeKind::Group(EnvId::LOCAL.to_owned())),
+            row(1, TreeNodeKind::Session(key(HarnessKind::Codex, "c"))),
+        ];
+        mark_blocks(&mut rows);
+
+        assert_eq!(rows[0].block, Some(Block { head: true, tail: false, by_env: false, custom: true }));
+        assert_eq!(rows[1].block, Some(Block { head: false, tail: false, by_env: false, custom: true }));
+        assert_eq!(rows[2].block, Some(Block { head: false, tail: true, by_env: false, custom: true }));
+        assert_eq!(rows[3].block, Some(Block { head: true, tail: false, by_env: true, custom: false }));
+        assert_eq!(rows[4].block, Some(Block { head: false, tail: true, by_env: true, custom: false }));
+    }
+
+    #[test]
+    fn group_picker_orders_nested_groups_with_counts() {
+        let folders = vec![
+            Folder { id: 2, parent: None, name: "Beta".into(), position: 2.0, collapsed: false },
+            Folder { id: 1, parent: None, name: "Alpha".into(), position: 1.0, collapsed: false },
+            Folder { id: 3, parent: Some(1), name: "Sub".into(), position: 1.0, collapsed: false },
+        ];
+        let mut counts = HashMap::new();
+        counts.insert(1, 3);
+        counts.insert(3, 1);
+
+        let ordered = ordered_group_rows(&folders, &counts);
+        let summary: Vec<(&str, usize, usize)> = ordered.iter().map(|(f, d, c)| (f.name.as_str(), *d, *c)).collect();
+        assert_eq!(summary, vec![("Alpha", 0, 3), ("Sub", 1, 1), ("Beta", 0, 0)]);
     }
 }
