@@ -46,7 +46,7 @@
 </p>
 
 <p align="center">
-  <img src=".github/readme/hero.png" alt="Bowyer in the Light theme: the session tree groups sessions by environment, harness and project, each with its harness's pixel critter, with three agent sessions under the Claude Code session that started them; the conversation shows folded tool calls and a code block above a composer with its own model and effort, and the side panel shows folding sections for the context window, plan limits, the session cost and the changed files" width="100%">
+  <img src=".github/readme/hero.png" alt="Bowyer in the Light theme: the session tree shows a custom group card (Checkout v2), This computer with Claude Code, OpenCode and Codex sessions and nested sub-agents, and remote SSH hosts (dev@gpu-node and staging-eu); the conversation shows folded tool calls and a code block above a composer with its own model and effort, and the side panel shows shadowed cards for the context window, plan limits, session cost and tokens" width="100%">
 </p>
 
 ## See it at work
@@ -89,7 +89,7 @@
       </ul>
     </td>
     <td width="50%" valign="top">
-      <img src=".github/readme/tree.png" alt="The session tree in the Light theme: This computer, then Claude Code, OpenCode and Codex, then projects, each session with its harness's pixel critter; under shop-api a Claude Code session marked your turn with three agent sessions nested under it">
+      <img src=".github/readme/tree.png" alt="The session tree in the Light theme: a custom Checkout v2 group card, This computer with Claude Code, OpenCode and Codex sessions and three nested sub-agent sessions, followed by SSH hosts dev@gpu-node and staging-eu">
     </td>
   </tr>
   <tr>
