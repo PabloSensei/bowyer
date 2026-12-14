@@ -982,9 +982,8 @@ pub struct Shell {
     open_runs: HashSet<(usize, usize)>,
     open_calls: HashSet<(usize, usize, usize)>,
     open_thinking: HashSet<(usize, usize)>,
-    /// Command rows of the right pane whose whole command line and output are open, by
-    /// their key (`live:` or `done:` and the tool call id).
-    open_commands: HashSet<String>,
+    /// Command opened in the modal overlay from the right pane (or live turn tasks).
+    command_modal: Option<CommandModal>,
     /// Compaction summaries the reader unfolded; the rest show only their title.
     open_summaries: HashSet<usize>,
     show_tools: bool,
@@ -1294,7 +1293,7 @@ impl Shell {
             open_runs: HashSet::new(),
             open_calls: HashSet::new(),
             open_thinking: HashSet::new(),
-            open_commands: HashSet::new(),
+            command_modal: None,
             open_summaries: HashSet::new(),
             show_tools: false,
             info_scroll: ScrollHandle::new(),
@@ -3095,6 +3094,7 @@ impl Shell {
             && self.mission.is_none()
             && self.quit_ask.is_none()
             && self.skill_ask.is_none()
+            && self.command_modal.is_none()
             && self.renaming.is_none()
             && self.context_menu.is_none()
             && !self.search_focus.is_focused(window)
@@ -3182,10 +3182,23 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        let primary = stroke.modifiers.control || stroke.modifiers.platform;
+        if self.command_modal.is_some() {
+            if primary && !stroke.modifiers.alt && !stroke.modifiers.shift {
+                if stroke.key == "c" && self.copy_command_modal_selection(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if stroke.key == "a" && self.select_all_command_modal(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            return;
+        }
         // Ctrl+C copies what is selected in the conversation. The composer keeps the
         // focus while the reader selects: its own selection, if any, goes first. Other
         // fields and the terminal copy their own text.
-        let primary = stroke.modifiers.control || stroke.modifiers.platform;
         let here = (self.composer_focus.is_focused(window) && !self.composer.has_selection()) || self.focus.is_focused(window);
         if primary
             && !stroke.modifiers.alt
@@ -3206,6 +3219,10 @@ impl Shell {
             if stroke.key == "escape" {
                 self.close_ssh_hosts(cx);
             }
+            return;
+        }
+        if stroke.key == "escape" && self.command_modal.take().is_some() {
+            cx.notify();
             return;
         }
         if stroke.key == "escape" && self.viewer.take().is_some() {
@@ -3328,7 +3345,7 @@ impl Shell {
         self.open_runs.clear();
         self.open_calls.clear();
         self.open_thinking.clear();
-        self.open_commands.clear();
+        self.command_modal = None;
         self.copied_command = None;
         self.open_summaries.clear();
         self.selection = None;
@@ -5222,10 +5239,10 @@ impl Shell {
             .map(|git| format!("{}{}", git.branch, if git.worktree { "  (worktree)" } else { "" }))
             .or_else(|| summary.git_branch.clone())
             .unwrap_or_else(|| "—".into());
-        let facts = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
+        let facts = info_card(&theme)
+            .px(px(12.))
+            .py(px(10.))
+            .gap(px(7.))
             .child(fact(t("environment"), env_label, &theme))
             .child(fact(t("folder"), summary.cwd.clone().unwrap_or_else(|| "—".into()), &theme))
             .child(fact(t("branch"), branch, &theme))
@@ -5457,7 +5474,18 @@ impl Shell {
             _ => TASKS_SHOWN,
         };
         let (agents_shown, commands_shown) = (shown_of(&self.agents_shown), shown_of(&self.tasks_shown));
-        let count_of = |n: usize| (n > 0).then(|| div().text_size(px(11.)).text_color(theme.text_muted).child(n.to_string()).into_any_element());
+        let count_of = |n: usize| {
+            (n > 0).then(|| {
+                div()
+                    .px(px(6.))
+                    .rounded(px(8.))
+                    .bg(theme.hover)
+                    .text_size(px(11.))
+                    .text_color(theme.text_muted)
+                    .child(n.to_string())
+                    .into_any_element()
+            })
+        };
         let (agents_count, commands_count) = (count_of(agents.len()), count_of(commands.len()));
         let more = |id: &'static str, hidden: usize, agents: bool, shown: usize, cx: &mut Context<Self>| {
             let key = summary.key.clone();
@@ -5525,10 +5553,12 @@ impl Shell {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.info_scroll)
-            .p(px(16.))
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(16.))
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(10.))
             .child(facts)
             .child(context)
             .children(plan)
@@ -5713,20 +5743,24 @@ enum FooterMenu {
 const FOLDING: [&str; 8] = ["context", "plan", "cost", "tokens", "outputs", "agents", "tasks", "notes"];
 
 impl Shell {
-    /// A section of the right pane whose title folds it: the title with a chevron and
-    /// `extra` beside it, and `body` under it while it is open.
+    /// A section of the right pane whose title folds it: rendered as a framed card with a
+    /// distinct header band, `extra` beside the title, and `body` under it while open.
     fn fold(&self, id: &'static str, title: &str, extra: Option<AnyElement>, body: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
         let folded = self.folded.contains(id);
+        let head_bg = theme.text.opacity(if theme.dark { 0.055 } else { 0.035 });
         let head = div()
             .id(SharedString::from(format!("fold-{id}")))
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(5.))
+            .cursor_pointer()
             .text_size(px(11.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_muted)
-            .hover(|style| style.text_color(theme.text_secondary))
+            .text_color(theme.text_secondary)
+            .hover(|style| style.text_color(theme.text))
             .child(icon_sized(if folded { "general/chevronRight" } else { "general/chevronDown" }, 12., &theme))
             .child(title.to_uppercase())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -5738,14 +5772,84 @@ impl Shell {
                 let _ = this.lib().set_setting("layout.tasks_collapsed", "0");
                 cx.notify();
             }));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(div().flex().items_center().justify_between().child(head).children(extra))
-            .when(!folded, |this| this.child(body))
+        info_card(&theme)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .bg(head_bg)
+                    .when(folded, |this| this.rounded(px(9.)))
+                    .when(!folded, |this| this.rounded_t(px(9.)).border_b_1().border_color(theme.border.opacity(0.6)))
+                    .child(head)
+                    .children(extra),
+            )
+            .when(!folded, |this| this.child(div().px(px(12.)).py(px(10.)).child(body)))
             .into_any_element()
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalField {
+    Command,
+    Output,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ModalSelection {
+    field: ModalField,
+    anchor: usize,
+    head: usize,
+    dragging: bool,
+    unit: SelectUnit,
+    origin: (usize, usize),
+}
+
+impl ModalSelection {
+    fn range(self, len: usize) -> Option<std::ops::Range<usize>> {
+        let from = self.anchor.min(self.head).min(len);
+        let to = self.anchor.max(self.head).min(len);
+        (from < to).then_some(from..to)
+    }
+
+    fn slice<'a>(self, text: &'a str) -> Option<&'a str> {
+        let range = self.range(text.len())?;
+        text.get(range).filter(|part| !part.is_empty())
+    }
+
+    fn drag_to(&mut self, offset: usize, letter: usize, text: &str) -> bool {
+        let (anchor, head) = match self.unit {
+            SelectUnit::Letter => (self.anchor, offset),
+            unit => {
+                let here = unit_around(text, letter, unit);
+                grow_selection(self.origin, (here.start, here.end))
+            }
+        };
+        let changed = (anchor, head) != (self.anchor, self.head);
+        self.anchor = anchor;
+        self.head = head;
+        changed
+    }
+}
+
+fn clamp_point(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Point<Pixels> {
+    point(
+        pos.x.clamp(bounds.left(), bounds.right()),
+        pos.y.clamp(bounds.top(), (bounds.bottom() - px(1.)).max(bounds.top())),
+    )
+}
+
+struct CommandModal {
+    key: String,
+    fallback: TaskRun,
+    cmd_scroll: ScrollHandle,
+    out_scroll: ScrollHandle,
+    selection: Option<ModalSelection>,
+    cmd_box: std::rc::Rc<std::cell::RefCell<Option<(Bounds<Pixels>, TextLayout)>>>,
+    out_box: std::rc::Rc<std::cell::RefCell<Option<(Bounds<Pixels>, TextLayout)>>>,
 }
 
 /// The key of a command row's detail: a live task and the completed entry of the same call
@@ -5754,12 +5858,27 @@ fn command_key(live: bool, id: &str) -> String {
     format!("{}:{id}", if live { "live" } else { "done" })
 }
 
-/// How much of a command's output the detail under its row previews: about a screenful.
+/// Finds the freshest `TaskRun` for `key`, checking live tasks first when opened from the
+/// running turn and falling back to completed tasks when the turn finishes.
+fn resolve_command_task<'a>(key: &str, live: &'a [TaskRun], done: &'a [TaskRun]) -> Option<&'a TaskRun> {
+    if let Some(id) = key.strip_prefix("live:") {
+        live.iter().find(|t| t.id == id).or_else(|| done.iter().find(|t| t.id == id))
+    } else if let Some(id) = key.strip_prefix("done:") {
+        done.iter().find(|t| t.id == id)
+    } else {
+        None
+    }
+}
+
+/// How much of a command's output a bounded preview keeps: about a screenful.
+#[cfg(test)]
 const OUTPUT_PREVIEW_LINES: usize = 12;
+#[cfg(test)]
 const OUTPUT_PREVIEW_CHARS: usize = 1000;
 
 /// The start of a command's output, at most [`OUTPUT_PREVIEW_LINES`] lines and
 /// [`OUTPUT_PREVIEW_CHARS`] bytes, ended by an ellipsis when there is more.
+#[cfg(test)]
 fn command_output_preview(text: &str) -> String {
     let mut shown = String::new();
     let mut cut = false;
@@ -5805,6 +5924,30 @@ fn task_row(task: &TaskRun, command: bool, theme: &Theme) -> Div {
         .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
         .when(command, |this| this.child(div().flex_none().text_color(theme.text_muted).child("$")))
         .child(div().truncate().when(command, |this| this.font_family(MONO).text_size(px(11.5))).child(task.title.clone()))
+}
+
+/// Framed card container for an information section of the right pane.
+fn info_card(theme: &Theme) -> Div {
+    let (bg, shadow_alpha) = if theme.dark {
+        (theme.text.opacity(0.035), 0.22)
+    } else {
+        (theme.editor_bg, 0.055)
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(10.))
+        .bg(bg)
+        .border_1()
+        .border_color(theme.border)
+        .shadow(vec![BoxShadow {
+            color: hsla(0., 0., 0., shadow_alpha),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(6.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
 }
 
 /// The body of a section: its parts one under another.
@@ -6131,8 +6274,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// A command row of the right pane, live or completed: a click opens its whole command
-    /// line and, once it ended, a preview of what it wrote.
+    /// A command row of the right pane, live or completed: a click opens a modal showing
+    /// its full command line and formatted output.
     pub(super) fn command_row(&self, task: &TaskRun, live: bool, trailing: Option<AnyElement>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let color = match task.status {
             TaskStatus::Running => theme.accent,
@@ -6140,109 +6283,444 @@ impl Shell {
             TaskStatus::Failed => theme.error,
         };
         let key = command_key(live, &task.id);
-        let expanded = self.open_commands.contains(&key);
+        let active = self.command_modal.as_ref().is_some_and(|modal| modal.key == key);
         let click_key = key.clone();
-        let detail_key = key.clone();
+        let click_task = task.clone();
         div()
+            .id(SharedString::from(format!("command-row-{key}")))
             .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                div()
-                    .id(SharedString::from(format!("command-row-{key}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(22.))
-                    .text_size(px(12.))
-                    .px(px(4.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.hover))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_command(click_key.clone(), cx)))
-                    .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
-                    .child(div().flex_none().text_color(theme.text_muted).child("$"))
-                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(11.5)).child(task.title.clone()))
-                    .children(trailing),
-            )
-            .when(expanded, |this| this.child(self.command_detail(task, &detail_key, theme, cx)))
+            .items_center()
+            .gap(px(8.))
+            .h(px(24.))
+            .text_size(px(12.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(active, |this| this.bg(theme.selection_inactive))
+            .when(!active, |this| this.hover(|style| style.bg(theme.hover)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_command_modal(click_key.clone(), click_task.clone(), cx)))
+            .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+            .child(div().flex_none().text_color(theme.text_muted).child("$"))
+            .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(11.5)).child(task.title.clone()))
+            .children(trailing)
             .into_any_element()
     }
 
-    /// What a command row opens: the whole command line, a copy button, and a preview of
-    /// the output, tinted with the error colour when the command failed.
-    fn command_detail(&self, task: &TaskRun, key: &str, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// Opens the modal viewer for a clicked command row.
+    fn open_command_modal(&mut self, key: String, task: TaskRun, cx: &mut Context<Self>) {
+        self.command_modal = Some(CommandModal {
+            key,
+            fallback: task,
+            cmd_scroll: ScrollHandle::new(),
+            out_scroll: ScrollHandle::new(),
+            selection: None,
+            cmd_box: Default::default(),
+            out_box: Default::default(),
+        });
+        cx.notify();
+    }
+
+    fn command_modal_texts(&self) -> Option<(String, String, Option<String>)> {
+        let modal = self.command_modal.as_ref()?;
+        let live_tasks = self.live_tasks();
+        let done_tasks = self.open.as_ref().map(|open| open.tasks.as_slice()).unwrap_or(&[]);
+        let task = resolve_command_task(&modal.key, &live_tasks, done_tasks).unwrap_or(&modal.fallback);
+        let command = task.command.as_deref().unwrap_or(task.title.as_str()).trim().to_owned();
+        let output = task.output.as_deref().map(|s| s.trim_matches(['\r', '\n'])).filter(|s| !s.trim().is_empty()).map(str::to_owned);
+        Some((modal.key.clone(), command, output))
+    }
+
+    fn copy_command_modal_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((key, command, output)) = self.command_modal_texts() else { return false };
+        let Some(sel) = self.command_modal.as_ref().and_then(|m| m.selection) else { return false };
+        let source = match sel.field {
+            ModalField::Command => command.as_str(),
+            ModalField::Output => output.as_deref().unwrap_or(""),
+        };
+        let Some(slice) = sel.slice(source).map(str::to_owned) else { return false };
+        let prefix = match sel.field {
+            ModalField::Command => "cmd",
+            ModalField::Output => "out",
+        };
+        self.copy_command(format!("{prefix}:{key}"), &slice, cx);
+        self.status = Some(t("code.copied").to_owned());
+        true
+    }
+
+    fn select_all_command_modal(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((_, command, output)) = self.command_modal_texts() else { return false };
+        let Some(modal) = &mut self.command_modal else { return false };
+        let field = modal.selection.map(|s| s.field).unwrap_or_else(|| if output.is_some() { ModalField::Output } else { ModalField::Command });
+        let len = match field {
+            ModalField::Command => command.len(),
+            ModalField::Output => output.as_ref().map_or(0, String::len),
+        };
+        if len == 0 {
+            return false;
+        }
+        modal.selection = Some(ModalSelection {
+            field,
+            anchor: 0,
+            head: len,
+            dragging: false,
+            unit: SelectUnit::All,
+            origin: (0, len),
+        });
+        cx.notify();
+        true
+    }
+
+    fn render_modal_selectable_text(
+        &self,
+        id: &'static str,
+        field: ModalField,
+        text: String,
+        color: Hsla,
+        box_ref: &std::rc::Rc<std::cell::RefCell<Option<(Bounds<Pixels>, TextLayout)>>>,
+        selected: Option<std::ops::Range<usize>>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let highlights = selection::with_selection(&text, Vec::new(), selected, text_selection(theme));
+        let styled = StyledText::new(text.clone()).with_highlights(highlights);
+        let layout = styled.layout().clone();
+        let down_layout = layout.clone();
+        let move_box = box_ref.clone();
+        let record_box = box_ref.clone();
+        let down_box = box_ref.clone();
+        let record = canvas(
+            move |bounds, _, _| {
+                *record_box.borrow_mut() = Some((bounds, layout.clone()));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        div()
+            .id(id)
+            .relative()
+            .w_full()
+            .cursor_text()
+            .text_color(color)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.focus.focus(window, cx);
+                    let Some(modal) = &mut this.command_modal else { return };
+                    let pos = if let Some((bounds, _)) = *down_box.borrow() {
+                        clamp_point(event.position, bounds)
+                    } else {
+                        event.position
+                    };
+                    let offset = text_index_at(&down_layout, pos);
+                    let letter = text_letter_at(&down_layout, pos);
+                    let unit = match event.click_count {
+                        2 => SelectUnit::Word,
+                        count if count >= 3 => SelectUnit::Line,
+                        _ => SelectUnit::Letter,
+                    };
+                    let sel = match modal.selection {
+                        _ if unit != SelectUnit::Letter => {
+                            let taken = unit_around(&text, letter, unit);
+                            ModalSelection { field, anchor: taken.start, head: taken.end, dragging: true, unit, origin: (taken.start, taken.end) }
+                        }
+                        Some(prev) if event.modifiers.shift && prev.field == field => {
+                            ModalSelection { field, anchor: prev.anchor, head: offset, dragging: true, unit: SelectUnit::Letter, origin: (prev.anchor, prev.anchor) }
+                        }
+                        _ => ModalSelection { field, anchor: offset, head: offset, dragging: true, unit: SelectUnit::Letter, origin: (offset, offset) },
+                    };
+                    modal.selection = Some(sel);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                let Some(modal) = &mut this.command_modal else { return };
+                let Some(sel) = &mut modal.selection else { return };
+                if !sel.dragging || sel.field != field || event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                if let Some((bounds, layout)) = move_box.borrow().as_ref() {
+                    let pos = clamp_point(event.position, *bounds);
+                    let offset = text_index_at(layout, pos);
+                    let letter = text_letter_at(layout, pos);
+                    if sel.drag_to(offset, letter, &layout.text()) {
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    if let Some(sel) = this.command_modal.as_mut().and_then(|m| m.selection.as_mut()) {
+                        sel.dragging = false;
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    if let Some(sel) = this.command_modal.as_mut().and_then(|m| m.selection.as_mut()) {
+                        sel.dragging = false;
+                    }
+                }),
+            )
+            .child(styled)
+            .child(record)
+            .into_any_element()
+    }
+
+    /// Full-window modal showing a clicked command's full command line and output clearly.
+    fn render_command_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.command_modal.as_ref()?;
+        let theme = *cx.global::<Theme>();
+        let live_tasks = self.live_tasks();
+        let done_tasks = self.open.as_ref().map(|open| open.tasks.as_slice()).unwrap_or(&[]);
+        let task = resolve_command_task(&modal.key, &live_tasks, done_tasks).unwrap_or(&modal.fallback);
         let failed = task.status == TaskStatus::Failed;
-        let command = task.command.as_deref().unwrap_or(task.title.as_str());
-        let copied = self.copied_command.as_ref().is_some_and(|(shown, at)| shown == key && at.elapsed().as_millis() < 1500);
-        let copy_key = key.to_owned();
-        let copy_text = command.to_owned();
-        let mut detail = div()
+        let (status_color, status_text) = match task.status {
+            TaskStatus::Running => (theme.accent, t("status.working")),
+            TaskStatus::Done => (theme.success, t("mission.state.done")),
+            TaskStatus::Failed => (theme.error, t("mission.state.failed")),
+        };
+        let command = task.command.as_deref().unwrap_or(task.title.as_str()).trim().to_owned();
+        let output = task.output.as_deref().map(|s| s.trim_matches(['\r', '\n'])).filter(|s| !s.trim().is_empty()).map(str::to_owned);
+        let cmd_selected = modal.selection.filter(|s| s.field == ModalField::Command).and_then(|s| s.range(command.len()));
+        let out_selected = modal
+            .selection
+            .filter(|s| s.field == ModalField::Output)
+            .and_then(|s| output.as_ref().and_then(|o| s.range(o.len())));
+
+        let copy_btn = |id: &'static str, copy_key: String, text: String, cx: &mut Context<Self>| {
+            let copied = self.copied_command.as_ref().is_some_and(|(shown, at)| *shown == copy_key && at.elapsed().as_millis() < 1500);
+            div()
+                .id(id)
+                .flex_none()
+                .h(px(22.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .text_color(if copied { theme.accent } else { theme.text_secondary })
+                .hover(|style| style.bg(theme.hover).text_color(theme.text))
+                .child(if copied { t("code.copied") } else { t("code.copy") })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.copy_command(copy_key.clone(), &text, cx);
+                }))
+        };
+        let copy_cmd = copy_btn("command-modal-copy-cmd", format!("cmd:{}", modal.key), command.clone(), cx);
+        let copy_out = output.clone().map(|out_text| copy_btn("command-modal-copy-out", format!("out:{}", modal.key), out_text, cx));
+        let cmd_elem = self.render_modal_selectable_text(
+            "command-modal-cmd-text",
+            ModalField::Command,
+            command,
+            theme.text,
+            &modal.cmd_box,
+            cmd_selected,
+            &theme,
+            cx,
+        );
+        let out_elem = output.as_ref().map(|out| {
+            self.render_modal_selectable_text(
+                "command-modal-out-text",
+                ModalField::Output,
+                out.clone(),
+                if failed { theme.error } else { theme.text_secondary },
+                &modal.out_box,
+                out_selected,
+                &theme,
+                cx,
+            )
+        });
+
+        let header = div()
             .flex()
-            .flex_col()
-            .gap(px(6.))
-            .ml(px(16.))
-            .p(px(8.))
-            .rounded(px(8.))
-            .bg(theme.main_bg)
-            .border_1()
-            .border_color(if failed { theme.error.opacity(0.5) } else { theme.border })
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
-                    .items_start()
-                    .gap(px(8.))
+                    .items_center()
+                    .gap(px(10.))
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_family(MONO)
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .whitespace_normal()
-                            .text_color(theme.text)
-                            .child(command.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("command-copy-{key}")))
                             .flex_none()
-                            .h(px(20.))
-                            .px(px(7.))
-                            .rounded(px(5.))
-                            .text_size(px(11.))
-                            .text_color(if copied { theme.accent } else { theme.text_secondary })
-                            .hover(|style| style.bg(theme.hover).text_color(theme.text))
-                            .child(if copied { t("code.copied") } else { t("code.copy") })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.copy_command(copy_key.clone(), &copy_text, cx))),
-                    ),
-            );
-        if let Some(output) = task.output.as_deref().map(str::trim).filter(|output| !output.is_empty()) {
-            detail = detail.child(
-                div()
-                    .id(SharedString::from(format!("command-output-{key}")))
-                    .max_h(px(170.))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .pt(px(5.))
-                    .font_family(MONO)
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .whitespace_normal()
-                    .text_color(if failed { theme.error } else { theme.text_muted })
-                    .child(command_output_preview(output)),
-            );
-        }
-        detail.into_any_element()
-    }
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(999.))
+                            .bg(status_color.opacity(0.14))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(status_color)
+                            .child(div().size(px(6.)).rounded_full().bg(status_color))
+                            .child(status_text),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(task.title.clone())),
+            )
+            .child(icon_button("command-modal-close", "general/close", t("window.close"), Some("Esc".into()), &theme).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.command_modal = None;
+                cx.notify();
+            })));
 
-    /// Opens or closes what a command row shows.
-    fn toggle_command(&mut self, key: String, cx: &mut Context<Self>) {
-        if !self.open_commands.remove(&key) {
-            self.open_commands.insert(key);
-        }
-        cx.notify();
+        let cmd_scroll = div()
+            .id("command-modal-cmd-body")
+            .w_full()
+            .max_h(px(160.))
+            .overflow_y_scroll()
+            .track_scroll(&modal.cmd_scroll)
+            .p(px(12.))
+            .font_family(MONO)
+            .text_size(px(12.5))
+            .line_height(px(19.))
+            .whitespace_normal()
+            .child(cmd_elem);
+
+        let command_card = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .bg(theme.main_bg)
+            .border_1()
+            .border_color(if failed { theme.error.opacity(0.45) } else { theme.border })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child("$")
+                            .child(t("command.command").to_uppercase()),
+                    )
+                    .child(copy_cmd),
+            )
+            .child(scrollable("command-modal-cmd-scroll", &modal.cmd_scroll, cmd_scroll, &theme, window, cx));
+
+        let output_body: AnyElement = match out_elem {
+            Some(elem) => {
+                let out_inner = div()
+                    .id("command-modal-out-body")
+                    .w_full()
+                    .min_h(px(120.))
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
+                    .track_scroll(&modal.out_scroll)
+                    .p(px(12.))
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .whitespace_normal()
+                    .child(elem);
+                scrollable("command-modal-out-scroll", &modal.out_scroll, out_inner, &theme, window, cx).into_any_element()
+            }
+            None => div()
+                .px(px(12.))
+                .py(px(18.))
+                .text_size(px(12.5))
+                .text_color(theme.text_muted)
+                .child(if task.status == TaskStatus::Running { t("status.working") } else { t("command.no_output") })
+                .into_any_element(),
+        };
+
+        let output_card = div()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .bg(theme.main_bg)
+            .border_1()
+            .border_color(if failed { theme.error.opacity(0.45) } else { theme.border })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if failed { theme.error } else { theme.text_muted })
+                            .child(t("command.output").to_uppercase())
+                            .when_some(output.as_ref().map(|o| o.lines().count()), |this, count| {
+                                this.child(
+                                    div()
+                                        .px(px(6.))
+                                        .rounded(px(8.))
+                                        .bg(theme.hover)
+                                        .text_color(theme.text_muted)
+                                        .font_weight(FontWeight::NORMAL)
+                                        .child(count.to_string()),
+                                )
+                            }),
+                    )
+                    .children(copy_out),
+            )
+            .child(output_body);
+
+        Some(
+            div()
+                .id("command-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0., 0., 0., 0.45))
+                .occlude()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.command_modal = None;
+                    cx.notify();
+                }))
+                .child(
+                    island(&theme)
+                        .id("command-modal")
+                        .w(px(760.))
+                        .max_w(relative(0.88))
+                        .max_h(relative(0.84))
+                        .p(px(18.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .bg(theme.editor_bg)
+                        .shadow(popup_shadow(&theme))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(header)
+                        .child(command_card)
+                        .child(output_card),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Copies a command line, and marks its button for a moment.
@@ -6549,6 +7027,7 @@ impl Render for Shell {
             self.notify_attention(key, call);
         }
         let viewer = self.render_viewer(window, cx);
+        let command_modal = self.render_command_modal(window, cx);
         let context_menu = self.render_context_menu(window, cx);
         let selection_bubble = self.render_selection_bubble(cx);
         let path_menu = self.render_path_menu(cx);
@@ -6601,6 +7080,7 @@ impl Render for Shell {
             .children(settings)
             .children(resize_border)
             .children(viewer)
+            .children(command_modal)
             .children(context_menu)
             .children(selection_bubble)
             .children(path_menu)
@@ -6777,6 +7257,50 @@ mod command_tests {
     fn a_short_command_output_is_shown_whole() {
         assert_eq!(super::command_output_preview("ok\n"), "ok");
         assert_eq!(super::command_output_preview("a\nb"), "a\nb");
+    }
+
+    #[test]
+    fn resolving_command_modal_task_tracks_live_and_finished_runs() {
+        let task = |id: &str, status: model::TaskStatus| model::TaskRun {
+            id: id.into(),
+            kind: model::ToolKind::Shell,
+            title: id.into(),
+            status,
+            started_ms: 0,
+            command: Some(format!("cmd {id}")),
+            output: Some("ok".into()),
+        };
+        let live = vec![task("1", model::TaskStatus::Running)];
+        let done = vec![task("1", model::TaskStatus::Done), task("2", model::TaskStatus::Failed)];
+
+        assert_eq!(
+            super::resolve_command_task("live:1", &live, &done).map(|t| t.status),
+            Some(model::TaskStatus::Running)
+        );
+        assert_eq!(
+            super::resolve_command_task("live:1", &[], &done).map(|t| t.status),
+            Some(model::TaskStatus::Done)
+        );
+        assert_eq!(
+            super::resolve_command_task("done:2", &live, &done).map(|t| t.status),
+            Some(model::TaskStatus::Failed)
+        );
+    }
+
+    #[test]
+    fn modal_selection_slices_and_grows_across_words() {
+        let text = "hello world\nsecond line";
+        let mut sel = super::ModalSelection {
+            field: super::ModalField::Output,
+            anchor: 0,
+            head: 5,
+            dragging: true,
+            unit: ui_kit::SelectUnit::Word,
+            origin: (0, 5),
+        };
+        assert_eq!(sel.slice(text), Some("hello"));
+        assert!(sel.drag_to(8, 7, text));
+        assert_eq!(sel.slice(text), Some("hello world"));
     }
 }
 

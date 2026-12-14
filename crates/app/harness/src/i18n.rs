@@ -830,6 +830,10 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("menu.new_group_placeholder", "New group…", "Новая группа…"),
     ("menu.no_groups_yet", "Type a name above and press Enter", "Введите название выше и нажмите Enter"),
     ("menu.moved_to_group", "Added to group", "Добавлено в группу"),
+    ("command.title", "Command", "Команда"),
+    ("command.command", "Command", "Команда"),
+    ("command.output", "Output", "Вывод"),
+    ("command.no_output", "No output", "Вывода нет"),
 ];
 
 /// The text of a key in the current language.

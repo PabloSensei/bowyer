@@ -721,4 +721,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("menu.new_group_placeholder", "新分组…"),
     ("menu.no_groups_yet", "在上方输入名称并按 Enter"),
     ("menu.moved_to_group", "已添加到分组"),
+    ("command.title", "命令"),
+    ("command.command", "命令"),
+    ("command.output", "输出"),
+    ("command.no_output", "无输出"),
 ];

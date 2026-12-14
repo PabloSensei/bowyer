@@ -721,4 +721,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("menu.new_group_placeholder", "Nouveau groupe…"),
     ("menu.no_groups_yet", "Saisissez un nom ci-dessus et appuyez sur Entrée"),
     ("menu.moved_to_group", "Ajouté au groupe"),
+    ("command.title", "Commande"),
+    ("command.command", "Commande"),
+    ("command.output", "Sortie"),
+    ("command.no_output", "Aucune sortie"),
 ];

@@ -120,8 +120,8 @@
         <li>The plan's five-hour and weekly limits, asked from Claude Code or Antigravity's <code>agy</code> without a model call (Antigravity's per group of models), or an API account's spending this month, with 30 days of history.</li>
         <li>Antigravity sessions show their model, context and tokens too, read from the conversation's own database.</li>
         <li>Token totals and a segmented chart by input, cache write, cache read and output, cache hit rate, cost at API prices (Anthropic, DeepSeek, OpenAI and Gemini), the price of the next turn and of a compaction at the current cache state, a countdown for the prompt cache, and while it is warm, what the same would cost once it is cold.</li>
-        <li>Every file the session changed as a tree, every command it ran (click a command for full details), and the sub-agents it started, the latest ten first.</li>
-        <li>Each section folds by its title; the context title keeps a small gauge of how full the window is.</li>
+        <li>Every file the session changed as a tree, every command it ran (click a command to open its full command line and output in a wide modal with text selection, <code>Ctrl+C</code>/<code>Ctrl+A</code> and Copy buttons), and the sub-agents it started, the latest ten first.</li>
+        <li>Each section lives in its own shadowed card and folds by its title; the context title keeps a small gauge of how full the window is.</li>
       </ul>
     </td>
     <td width="50%" valign="top">

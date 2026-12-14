@@ -721,4 +721,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("menu.new_group_placeholder", "新しいグループ…"),
     ("menu.no_groups_yet", "上に名前を入力して Enter を押してください"),
     ("menu.moved_to_group", "グループに追加しました"),
+    ("command.title", "コマンド"),
+    ("command.command", "コマンド"),
+    ("command.output", "出力"),
+    ("command.no_output", "出力なし"),
 ];
