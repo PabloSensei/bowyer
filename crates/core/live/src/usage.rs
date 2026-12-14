@@ -2,6 +2,10 @@
 //! has, or that the account pays by API key. Claude Code answers a `get_usage` control
 //! request on stream-json input without a model call; standard input closing ends it.
 
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 
 /// Claude Code's arguments for the request. `--setting-sources project` in an empty folder
@@ -311,6 +315,184 @@ pub fn parse_antigravity(output: &str) -> Plan {
     Plan::Limits { name: None, windows, extra: None }
 }
 
+/// Asks Codex for its subscription limits and login method via `codex app-server --stdio`.
+pub fn probe_codex(env: &dyn envs::Environment, folder: Option<&str>) -> (Plan, Option<Account>) {
+    match codex_rpc_output(env, folder) {
+        Ok(output) => parse_codex(&output),
+        Err(error) => (Plan::Unknown(model::shorten(&error.to_string(), 200)), None),
+    }
+}
+
+fn codex_rpc_output(env: &dyn envs::Environment, folder: Option<&str>) -> std::io::Result<String> {
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"clientInfo": {"name": "bowyer", "version": env!("CARGO_PKG_VERSION")}, "capabilities": {"experimentalApi": true}},
+    })
+    .to_string();
+    let initialized = r#"{"jsonrpc":"2.0","method":"initialized"}"#;
+    let limits = r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#;
+    let account = r#"{"jsonrpc":"2.0","id":3,"method":"account/read","params":{}}"#;
+
+    if env.id().is_local() {
+        let (program, prefix) = crate::resolve_program("codex").unwrap_or_else(|| ("codex".into(), Vec::new()));
+        let mut command = Command::new(&program);
+        command.args(&prefix).args(["app-server", "--stdio"]);
+        if let Some(dir) = folder {
+            command.current_dir(dir);
+        }
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = command.spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let _ = writeln!(stdin, "{init}");
+        let _ = stdin.flush();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut lines = Vec::new();
+        let (mut sent_follow, mut got_limits, mut got_account) = (false, false, false);
+        while Instant::now() < deadline && !(got_limits && got_account) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(line) = rx.recv_timeout(left) else { break };
+            lines.push(line.clone());
+            if let Ok(msg) = serde_json::from_str::<Value>(&line) {
+                match msg.get("id").and_then(Value::as_u64) {
+                    Some(1) if !sent_follow => {
+                        sent_follow = true;
+                        let _ = write!(stdin, "{initialized}\n{limits}\n{account}\n");
+                        let _ = stdin.flush();
+                    }
+                    Some(2) => got_limits = true,
+                    Some(3) => got_account = true,
+                    _ => {}
+                }
+            }
+        }
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        if lines.is_empty() {
+            return Err(std::io::Error::other("codex app-server returned no output"));
+        }
+        return Ok(lines.join("\n"));
+    }
+
+    let script = format!(
+        "umask 077; d=\"$HOME/{HOST_FOLDER}\"; mkdir -p \"$d\" && cd \"$d\" && python3 -c '\n\
+import json, select, subprocess, time\n\
+p = subprocess.Popen([\"codex\", \"app-server\", \"--stdio\"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)\n\
+p.stdin.write({init_py} + \"\\n\"); p.stdin.flush()\n\
+sent = False; seen = set(); end = time.monotonic() + 6.0\n\
+while time.monotonic() < end and len(seen) < 2:\n\
+    r, _, _ = select.select([p.stdout], [], [], max(0.05, end - time.monotonic()))\n\
+    if not r: break\n\
+    line = p.stdout.readline()\n\
+    if not line: break\n\
+    print(line, end=\"\", flush=True)\n\
+    try: m = json.loads(line)\n\
+    except Exception: continue\n\
+    i = m.get(\"id\")\n\
+    if i == 1 and not sent:\n\
+        sent = True\n\
+        p.stdin.write({follow_py} + \"\\n\"); p.stdin.flush()\n\
+    elif i in (2, 3): seen.add(i)\n\
+p.terminate()\n\
+'",
+        init_py = serde_json::to_string(&init).unwrap_or_default(),
+        follow_py = serde_json::to_string(&format!("{initialized}\n{limits}\n{account}")).unwrap_or_default(),
+    );
+    env.run("sh", &["-c", &script], None)
+}
+
+/// Parses JSON-RPC replies to `account/rateLimits/read` (`id: 2`) and `account/read` (`id: 3`).
+pub fn parse_codex(output: &str) -> (Plan, Option<Account>) {
+    let messages: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()).collect();
+    let by_id = |id: u64| messages.iter().find(|msg| msg.get("id").and_then(Value::as_u64) == Some(id));
+    let account_msg = by_id(3);
+    let account_obj = account_msg.and_then(|msg| msg.pointer("/result/account"));
+    let account_kind = account_obj.and_then(|acc| acc.get("type")).and_then(Value::as_str);
+    let email = account_obj.and_then(|acc| acc.get("email")).and_then(Value::as_str).map(str::to_owned);
+    let plan_name = account_obj
+        .and_then(|acc| acc.get("planType"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let limits_msg = by_id(2);
+    if let Some(result) = limits_msg.and_then(|msg| msg.get("result")) {
+        let mut windows = Vec::new();
+        let mut snap_plan = None;
+        let push_window = |windows: &mut Vec<Window>, model: Option<String>, win: &Value| {
+            let Some(percent) = win.get("usedPercent").and_then(Value::as_f64) else { return };
+            let mins = win.get("windowDurationMins").and_then(Value::as_i64).unwrap_or(300);
+            let kind = if mins <= 360 { WindowKind::FiveHours } else { WindowKind::Week };
+            let resets_ms = win
+                .get("resetsAt")
+                .and_then(Value::as_i64)
+                .filter(|&at| at > 0)
+                .map(|at| if at < 1_000_000_000_000 { at * 1000 } else { at });
+            windows.push(Window { kind, model, percent: percent.clamp(0.0, 100.0), resets_ms });
+        };
+        let mut snapshots: Vec<(Option<String>, &Value)> = Vec::new();
+        if let Some(by_limit) = result.get("rateLimitsByLimitId").and_then(Value::as_object)
+            && !by_limit.is_empty()
+        {
+            for (id, snap) in by_limit {
+                let label = snap
+                    .get("limitName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && *s != "Codex")
+                    .map(str::to_owned)
+                    .or_else(|| (by_limit.len() > 1).then(|| id.clone()));
+                snapshots.push((label, snap));
+            }
+        } else if let Some(snap) = result.get("rateLimits").filter(|v| v.is_object()) {
+            snapshots.push((None, snap));
+        }
+        for (label, snap) in snapshots {
+            if snap_plan.is_none() {
+                snap_plan = snap.get("planType").and_then(Value::as_str).map(str::to_owned);
+            }
+            if let Some(primary) = snap.get("primary").filter(|v| v.is_object()) {
+                push_window(&mut windows, label.clone(), primary);
+            }
+            if let Some(secondary) = snap.get("secondary").filter(|v| v.is_object()) {
+                push_window(&mut windows, label, secondary);
+            }
+        }
+        let name = plan_name.or(snap_plan);
+        let account = (name.is_some() || email.is_some()).then(|| Account { method: name.clone(), email: email.clone(), organization: None });
+        if !windows.is_empty() {
+            return (Plan::Limits { name, windows, extra: None }, account);
+        }
+    }
+
+    if account_kind == Some("apiKey") {
+        return (Plan::Api, Some(Account { method: Some("API key".into()), email, organization: None }));
+    }
+    if let Some(msg) = limits_msg
+        && let Some(err) = msg.pointer("/error/message").and_then(Value::as_str)
+    {
+        return (Plan::Unknown(model::shorten(err, 200)), email.map(|e| Account { email: Some(e), ..Default::default() }));
+    }
+    if account_msg.and_then(|m| m.pointer("/result/requiresOpenaiAuth")).and_then(Value::as_bool) == Some(true) && account_kind.is_none() {
+        return (Plan::Unknown("Codex is not signed in".into()), None);
+    }
+    (Plan::Unknown(model::shorten(output.trim(), 200)), None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,5 +681,30 @@ mod tests {
         assert!(windows.iter().any(|w| w.kind == WindowKind::FiveHours), "{windows:?}");
         assert!(windows.iter().any(|w| w.kind == WindowKind::Week && w.model.is_none()), "{windows:?}");
         assert!(output.contains("\"total_cost_usd\":0"), "no model call");
+    }
+
+    #[test]
+    fn codex_limits_and_api_key_read_from_rpc() {
+        let chatgpt = [
+            json!({"id": 2, "result": {"rateLimits": {"planType": "pro", "primary": {"usedPercent": 24, "resetsAt": 1_800_000_000, "windowDurationMins": 300}, "secondary": {"usedPercent": 61, "resetsAt": 1_800_500_000, "windowDurationMins": 10080}}}}).to_string(),
+            json!({"id": 3, "result": {"account": {"type": "chatgpt", "email": "dev@example.com", "planType": "pro"}}}).to_string(),
+        ]
+        .join("\n");
+        let (plan, account) = parse_codex(&chatgpt);
+        let Plan::Limits { name, windows, .. } = plan else { panic!("{plan:?}") };
+        assert_eq!(name.as_deref(), Some("pro"));
+        assert_eq!(windows.len(), 2);
+        assert_eq!((windows[0].kind, windows[0].percent as i64, windows[0].resets_ms), (WindowKind::FiveHours, 24, Some(1_800_000_000_000)));
+        assert_eq!((windows[1].kind, windows[1].percent as i64), (WindowKind::Week, 61));
+        assert_eq!(account.unwrap().email.as_deref(), Some("dev@example.com"));
+
+        let api_key = [
+            json!({"id": 2, "error": {"code": -32600, "message": "chatgpt authentication required to read rate limits"}}).to_string(),
+            json!({"id": 3, "result": {"account": {"type": "apiKey"}, "requiresOpenaiAuth": true}}).to_string(),
+        ]
+        .join("\n");
+        let (plan, account) = parse_codex(&api_key);
+        assert_eq!(plan, Plan::Api);
+        assert_eq!(account.unwrap().method.as_deref(), Some("API key"));
     }
 }

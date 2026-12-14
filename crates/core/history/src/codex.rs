@@ -78,6 +78,14 @@ fn summary_of_head(env: &dyn Environment, meta: &envs::FileMeta, head: &str) -> 
                 }
                 summary.cwd = payload.get("cwd").and_then(Value::as_str).map(str::to_owned);
                 summary.git_branch = payload.pointer("/git/branch").and_then(Value::as_str).map(str::to_owned);
+                if let Some(parent) = payload
+                    .pointer("/source/subagent/thread_spawn/parent_thread_id")
+                    .or_else(|| payload.pointer("/source/subAgent/thread_spawn/parent_thread_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    summary.parent = Some(parent.to_owned());
+                }
                 if let Some(ms) = payload.get("timestamp").and_then(Value::as_str).and_then(parse_rfc3339_ms) {
                     summary.created_ms = ms;
                 }
@@ -253,8 +261,12 @@ pub fn parse_transcript(text: &str) -> Transcript {
                         push(&mut transcript, Role::Assistant, timestamp_ms, Block::Thinking { text }, false);
                     }
                 }
-                "function_call" | "custom_tool_call" | "local_shell_call" => {
-                    let name = payload.get("name").and_then(Value::as_str).unwrap_or("shell").to_owned();
+                "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" => {
+                    let name = payload
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(if payload_type == "web_search_call" { "web_search" } else { "shell" })
+                        .to_owned();
                     let input = match payload.get("arguments").and_then(Value::as_str) {
                         Some(arguments) => serde_json::from_str(arguments).unwrap_or(Value::String(arguments.to_owned())),
                         None => match payload.get("input") {
@@ -566,5 +578,19 @@ mod tests {
         let sessions = CodexSource.scan(&env, &(), dir.path()).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].key.id, "0199aaaa-bbbb-cccc-dddd-eeeeffff0000");
+    }
+
+    #[test]
+    fn subagent_rollout_links_its_parent_session() {
+        let dir = TempDir::new("codex_subagent_parent");
+        let day = dir.path().join(".codex/sessions/2026/10/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let child = r#"{"timestamp":"2026-10-01T09:00:00.000Z","type":"session_meta","payload":{"id":"child-1","timestamp":"2026-10-01T09:00:00.000Z","cwd":"/work/api","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent-0","depth":1}}}}}
+{"timestamp":"2026-10-01T09:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Audit tests"}]}}
+"#;
+        std::fs::write(day.join("rollout-2026-10-01T09-00-00-child-1.jsonl"), child).unwrap();
+        let sessions = CodexSource.scan(&LocalEnvironment::with_home(dir.path()), &(), dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].parent.as_deref(), Some("parent-0"));
     }
 }

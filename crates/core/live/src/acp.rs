@@ -91,10 +91,14 @@ pub(crate) fn parse_answers(reply: &str) -> Option<Vec<Answer>> {
 /// Writes lines to the agent from the turn's thread and from the threads that wait for
 /// the user's answers.
 #[derive(Clone)]
-struct Writer(Arc<Mutex<Box<dyn Write + Send>>>);
+pub(crate) struct Writer(Arc<Mutex<Box<dyn Write + Send>>>);
 
 impl Writer {
-    fn send(&self, message: &Value) -> bool {
+    pub(crate) fn new(writer: impl Write + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Box::new(writer))))
+    }
+
+    pub(crate) fn send(&self, message: &Value) -> bool {
         let Ok(mut out) = self.0.lock() else { return false };
         writeln!(out, "{message}").and_then(|_| out.flush()).is_ok()
     }
@@ -305,6 +309,7 @@ pub(crate) fn run_turn(
                     }
                 }
                 (Some("session/request_permission"), Some(request)) => ask(&writer, request.clone(), &message["params"], spec.permission, sender),
+                (Some("elicitation/create"), Some(request)) => elicit(&writer, request.clone(), &message["params"], sender),
                 (Some(_), Some(request)) => {
                     // No file system or terminal was offered: the agent works on its own.
                     writer.send(&json!({"jsonrpc": "2.0", "id": request, "error": {"code": -32601, "message": "not offered by Bowyer"}}));
@@ -317,7 +322,11 @@ pub(crate) fn run_turn(
 
     let init = json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+        "clientCapabilities": {
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            "elicitation": {"form": {}},
+        },
         "clientInfo": {"name": "bowyer", "version": env!("CARGO_PKG_VERSION")},
     });
     if let Err(error) = call("initialize", init, &mut builder, false, None) {
@@ -412,6 +421,213 @@ fn ask(writer: &Writer, request: Value, params: &Value, permission: Permission, 
     }
     let writer = writer.clone();
     thread::spawn(move || reply(&writer, answers.recv().ok().flatten()));
+}
+
+struct ElicitField {
+    key: String,
+    other_key: Option<String>,
+    text_only: bool,
+    values: Vec<Value>,
+    question: AskQuestion,
+}
+
+fn elicit_key_order(key: &str) -> (u8, u64, &str) {
+    let base = key.strip_suffix("_other").unwrap_or(key);
+    if let Some(rest) = base.strip_prefix('q')
+        && !rest.is_empty()
+        && let Ok(n) = rest.parse::<u64>()
+    {
+        return (0, n, key);
+    }
+    (1, 0, key)
+}
+
+fn enum_choices(schema: &Value) -> (Vec<String>, Vec<Value>) {
+    for key in ["oneOf", "anyOf"] {
+        if let Some(entries) = schema.get(key).and_then(Value::as_array) {
+            let mut choices = Vec::new();
+            let mut values = Vec::new();
+            for entry in entries {
+                let Some(val) = entry.get("const").cloned() else { continue };
+                let label = entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| val.as_str().map(str::to_owned).unwrap_or_else(|| val.to_string()));
+                choices.push(label);
+                values.push(val);
+            }
+            if !choices.is_empty() {
+                return (choices, values);
+            }
+        }
+    }
+    if let Some(items) = schema.get("enum").and_then(Value::as_array) {
+        let names = schema.get("enumNames").and_then(Value::as_array);
+        let mut choices = Vec::with_capacity(items.len());
+        let mut values = Vec::with_capacity(items.len());
+        for (ix, val) in items.iter().enumerate() {
+            let label = names
+                .and_then(|list| list.get(ix))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| val.as_str().map(str::to_owned).unwrap_or_else(|| val.to_string()));
+            choices.push(label);
+            values.push(val.clone());
+        }
+        return (choices, values);
+    }
+    (Vec::new(), Vec::new())
+}
+
+fn elicit_fields(params: &Value) -> Vec<ElicitField> {
+    let message = params.get("message").and_then(Value::as_str).unwrap_or("").trim();
+    let Some(props) = params.pointer("/requestedSchema/properties").and_then(Value::as_object) else {
+        let text = if message.is_empty() { "Question".to_owned() } else { message.to_owned() };
+        return vec![ElicitField {
+            key: "answer".to_owned(),
+            other_key: None,
+            text_only: true,
+            values: Vec::new(),
+            question: AskQuestion { text, header: String::new(), choices: Vec::new(), multi: false },
+        }];
+    };
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort_by(|a, b| elicit_key_order(a).cmp(&elicit_key_order(b)));
+    let mut fields = Vec::new();
+    for key in keys {
+        // `qN_other` is paired with `qN` as its write-in field rather than shown as a second card.
+        if let Some(base) = key.strip_suffix("_other")
+            && props.contains_key(base)
+        {
+            continue;
+        }
+        let prop = &props[key];
+        let prop_type = prop.get("type").and_then(Value::as_str).unwrap_or("string");
+        let title = prop.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let desc = prop.get("description").and_then(Value::as_str).unwrap_or("").trim();
+        let (multi, (choices, values)) = if prop_type == "array" {
+            let inner = prop.get("items").unwrap_or(&Value::Null);
+            (true, enum_choices(inner))
+        } else if prop_type == "boolean" {
+            (false, (vec!["Yes".to_owned(), "No".to_owned()], vec![json!(true), json!(false)]))
+        } else {
+            (false, enum_choices(prop))
+        };
+        let text_only = choices.is_empty();
+        let text = if !title.is_empty() {
+            title.to_owned()
+        } else if !desc.is_empty() {
+            desc.to_owned()
+        } else if !message.is_empty() && fields.is_empty() {
+            message.to_owned()
+        } else {
+            key.clone()
+        };
+        let header = if !title.is_empty() && !desc.is_empty() && title != desc { desc.to_owned() } else { String::new() };
+        let other = format!("{key}_other");
+        let other_key = props.contains_key(&other).then_some(other);
+        fields.push(ElicitField {
+            key: key.clone(),
+            other_key,
+            text_only,
+            values,
+            question: AskQuestion { text, header, choices, multi },
+        });
+    }
+    if fields.is_empty() {
+        let text = if message.is_empty() { "Question".to_owned() } else { message.to_owned() };
+        fields.push(ElicitField {
+            key: "answer".to_owned(),
+            other_key: None,
+            text_only: true,
+            values: Vec::new(),
+            question: AskQuestion { text, header: String::new(), choices: Vec::new(), multi: false },
+        });
+    }
+    fields
+}
+
+/// Surfaces an ACP `elicitation/create` request (such as Antigravity's `ask_question`) to
+/// the window as a question card and replies with the user's picks/write-in or decline.
+pub(crate) fn elicit(writer: &Writer, request: Value, params: &Value, sender: &UnboundedSender<LiveEvent>) {
+    let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
+    if mode != "form" {
+        writer.send(&json!({"jsonrpc": "2.0", "id": request, "result": {"action": "decline"}}));
+        return;
+    }
+    let fields = elicit_fields(params);
+    let questions: Vec<AskQuestion> = fields.iter().map(|field| field.question.clone()).collect();
+    let refuse = ("cancel".to_owned(), "reject_once".to_owned(), String::new());
+    let (title, options, shown_questions) = if let [single] = questions.as_slice()
+        && !single.multi
+        && !single.choices.is_empty()
+    {
+        let mut options: Vec<(String, String, String)> =
+            single.choices.iter().enumerate().map(|(n, label)| (format!("choice:{n}"), "choice".to_owned(), label.clone())).collect();
+        options.push(refuse);
+        (single.text.clone(), options, Vec::new())
+    } else {
+        (questions[0].text.clone(), vec![refuse], questions)
+    };
+    let tool_call_id = params
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("elicit-{request}"));
+    let (answer, answers) = mpsc::channel();
+    let ask = PermissionAsk { tool_call_id, title, kind: "question".to_owned(), options, questions: shown_questions, reply: answer };
+    if sender.unbounded_send(LiveEvent::Permission(ask)).is_err() {
+        writer.send(&json!({"jsonrpc": "2.0", "id": request, "result": {"action": "cancel"}}));
+        return;
+    }
+    let writer = writer.clone();
+    thread::spawn(move || {
+        let reply = answers.recv().ok().flatten();
+        let result = match reply.as_deref() {
+            Some(choice) if choice.starts_with("choice:") => choice
+                .strip_prefix("choice:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|n| vec![Answer { picked: vec![n], text: String::new() }]),
+            Some(choice) if choice.starts_with("answers:") => parse_answers(choice),
+            _ => None,
+        };
+        let payload = match result {
+            Some(given) if given.len() == fields.len() && given.iter().any(|a| !a.is_empty()) => {
+                let mut content = serde_json::Map::new();
+                for (field, answer) in fields.iter().zip(given) {
+                    let typed = answer.text.trim();
+                    if field.text_only {
+                        if !typed.is_empty() {
+                            content.insert(field.key.clone(), json!(typed));
+                        }
+                        continue;
+                    }
+                    if !typed.is_empty() {
+                        if let Some(other) = &field.other_key {
+                            content.insert(other.clone(), json!(typed));
+                        } else if !field.question.multi && answer.picked.is_empty() {
+                            content.insert(field.key.clone(), json!(typed));
+                        }
+                    }
+                    if field.question.multi {
+                        let selected: Vec<Value> = answer.picked.iter().filter_map(|&ix| field.values.get(ix).cloned()).collect();
+                        if !selected.is_empty() {
+                            content.insert(field.key.clone(), Value::Array(selected));
+                        }
+                    } else if let Some(&ix) = answer.picked.first()
+                        && let Some(val) = field.values.get(ix)
+                    {
+                        content.insert(field.key.clone(), val.clone());
+                    }
+                }
+                json!({"action": "accept", "content": content})
+            }
+            _ => json!({"action": "decline"}),
+        };
+        writer.send(&json!({"jsonrpc": "2.0", "id": request, "result": payload}));
+    });
 }
 
 /// The `file:` URI of a path, `/` or `\` separated: a space, `#`, `%` or a letter
@@ -717,5 +933,138 @@ for line in sys.stdin:
         assert_eq!(automatic_answer(Permission::AcceptEdits, "execute", &options), None);
         assert_eq!(automatic_answer(Permission::Settings, "edit", &options), None);
         assert_eq!(automatic_answer(Permission::Bypass, "execute", &options).as_deref(), Some("once"));
+    }
+
+    fn wait_for_sent_result(written: &Arc<Mutex<Vec<u8>>>, id: u64) -> Value {
+        for _ in 0..100 {
+            let sent = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+            if let Some(found) = sent
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|m| m["id"] == id && m.get("result").is_some())
+            {
+                return found;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("timed out waiting for reply to request {id}");
+    }
+
+    #[test]
+    fn antigravity_elicitation_shows_question_and_replies_even_under_bypass() {
+        let mut lines = agent_lines(4);
+        lines.insert(
+            4,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "sessionId": "ses_1",
+                    "toolCallId": "q_call_1",
+                    "message": "Choose target version",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "q0": {
+                                "type": "string",
+                                "title": "Which version should we release?",
+                                "oneOf": [
+                                    {"const": "opt_0", "title": "0.2.0"},
+                                    {"const": "opt_1", "title": "0.2.1"}
+                                ]
+                            },
+                            "q0_other": {
+                                "type": "string",
+                                "title": "Other"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(written.clone());
+        let (sender, mut events) = unbounded();
+        let reader = thread::spawn(move || run_turn(sink, lines.into_iter(), &spec(None, Permission::Bypass), &[], &sender));
+        let ask = loop {
+            match events.try_next() {
+                Ok(Some(LiveEvent::Permission(ask))) => break ask,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the elicitation never arrived"),
+                Err(_) => thread::yield_now(),
+            }
+        };
+        assert_eq!((ask.tool_call_id.as_str(), ask.kind.as_str()), ("q_call_1", "question"));
+        assert!(ask.questions.is_empty(), "single non-multi question renders choices as direct buttons");
+        assert_eq!(ask.options[0].2, "0.2.0");
+        ask.reply.send(Some("choice:0".into())).unwrap();
+        assert_eq!(reader.join().unwrap(), None);
+
+        let answer = wait_for_sent_result(&written, 7);
+        assert_eq!(answer["result"], json!({"action": "accept", "content": {"q0": "opt_0"}}));
+        let sent = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        let init = sent.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|m| m["method"] == "initialize").unwrap();
+        assert_eq!(init["params"]["clientCapabilities"]["elicitation"]["form"], json!({}));
+    }
+
+    #[test]
+    fn multi_question_elicitation_sorts_naturally_and_keeps_write_in() {
+        let mut lines = agent_lines(4);
+        lines.insert(
+            4,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "toolCallId": "q_call_multi",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "q0": {"type": "array", "title": "Targets?", "items": {"anyOf": [{"const": "win", "title": "Windows"}, {"const": "lin", "title": "Linux"}]}},
+                            "q1": {"type": "string", "title": "Mode?", "oneOf": [{"const": "fast", "title": "Fast"}]},
+                            "q1_other": {"type": "string", "title": "Custom mode"},
+                            "q10": {"type": "string", "title": "Notes?"}
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(written.clone());
+        let (sender, mut events) = unbounded();
+        let reader = thread::spawn(move || run_turn(sink, lines.into_iter(), &spec(None, Permission::Settings), &[], &sender));
+        let ask = loop {
+            match events.try_next() {
+                Ok(Some(LiveEvent::Permission(ask))) => break ask,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the elicitation never arrived"),
+                Err(_) => thread::yield_now(),
+            }
+        };
+        assert_eq!(ask.questions.len(), 3);
+        assert_eq!(ask.questions[0].text, "Targets?");
+        assert!(ask.questions[0].multi);
+        assert_eq!(ask.questions[1].text, "Mode?");
+        assert_eq!(ask.questions[2].text, "Notes?");
+        ask.reply
+            .send(Some(PermissionAsk::answers(&[
+                Answer { picked: vec![0, 1], text: String::new() },
+                Answer { picked: vec![], text: "custom".into() },
+                Answer { picked: vec![], text: "ship it".into() },
+            ])))
+            .unwrap();
+        assert_eq!(reader.join().unwrap(), None);
+
+        let answer = wait_for_sent_result(&written, 9);
+        assert_eq!(
+            answer["result"],
+            json!({"action": "accept", "content": {"q0": ["win", "lin"], "q1_other": "custom", "q10": "ship it"}})
+        );
     }
 }

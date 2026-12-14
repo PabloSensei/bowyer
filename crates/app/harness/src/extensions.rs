@@ -2,6 +2,7 @@
 //! config files through the environment, so remote hosts work too. Switching a Claude Code plugin
 //! on or off writes `enabledPlugins` in its settings, after a backup of the file.
 
+use std::collections::HashSet;
 use std::io;
 
 use envs::{Environment, ReadRange};
@@ -136,13 +137,38 @@ fn table_segments(rest: &str) -> Vec<String> {
     segments
 }
 
-/// Server names of `[mcp_servers.NAME]` tables in the TOML of Codex, with `enabled`.
-fn codex_servers(toml: &str) -> Vec<Extension> {
+/// Normalizes a Codex `SKILL.md` path from `config.toml` for matching against scanned folders.
+fn normalize_skill_path(path: &str) -> String {
+    let clean = path.trim().trim_matches('"').trim_matches('\'').replace('\\', "/");
+    let clean = clean.strip_suffix("/SKILL.md").unwrap_or(&clean);
+    clean.to_ascii_lowercase()
+}
+
+/// MCP servers (`[mcp_servers.NAME]`), plugins (`[plugins."NAME"]`) and disabled skill folders
+/// (`[[skills.config]]` with `enabled = false`) read from Codex's `config.toml`.
+fn codex_config_extensions(toml: &str) -> (Vec<Extension>, HashSet<String>) {
+    enum Section {
+        Server(usize),
+        Plugin(usize),
+        SkillConfig { path: Option<String>, enabled: bool },
+    }
     let mut out: Vec<Extension> = Vec::new();
-    let mut current: Option<usize> = None;
+    let mut disabled_skills: HashSet<String> = HashSet::new();
+    let mut current: Option<Section> = None;
+    let flush_skill = |section: Option<Section>, disabled: &mut HashSet<String>| {
+        if let Some(Section::SkillConfig { path: Some(path), enabled: false }) = section {
+            disabled.insert(normalize_skill_path(&path));
+        }
+    };
     for line in toml.lines() {
         let line = line.trim();
+        if line == "[[skills.config]]" {
+            flush_skill(current.take(), &mut disabled_skills);
+            current = Some(Section::SkillConfig { path: None, enabled: true });
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("[mcp_servers.") {
+            flush_skill(current.take(), &mut disabled_skills);
             current = match table_segments(rest).split_first() {
                 Some((name, [])) => {
                     out.push(Extension {
@@ -153,27 +179,70 @@ fn codex_servers(toml: &str) -> Vec<Extension> {
                         detail: String::new(),
                         toggleable: false,
                     });
-                    Some(out.len() - 1)
+                    Some(Section::Server(out.len() - 1))
                 }
                 // A nested table (`env`, `tools`…) of a server: its keys are not the server's.
                 _ => None,
             };
             continue;
         }
-        if line.starts_with('[') {
-            current = None;
+        if let Some(rest) = line.strip_prefix("[plugins.") {
+            flush_skill(current.take(), &mut disabled_skills);
+            current = match table_segments(rest).split_first() {
+                Some((name, [])) => {
+                    out.push(Extension {
+                        kind: ExtensionKind::Plugin,
+                        name: name.clone(),
+                        scope: "user",
+                        enabled: true,
+                        detail: String::new(),
+                        toggleable: false,
+                    });
+                    Some(Section::Plugin(out.len() - 1))
+                }
+                _ => None,
+            };
             continue;
         }
-        let Some(current) = current.and_then(|ix| out.get_mut(ix)) else { continue };
-        if let Some((key, value)) = line.split_once('=') {
-            match key.trim() {
-                "enabled" => current.enabled = value.trim() != "false",
-                "command" | "url" => current.detail = value.trim().trim_matches('"').to_owned(),
-                _ => {}
+        if line.starts_with('[') {
+            flush_skill(current.take(), &mut disabled_skills);
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        let value = value.trim();
+        match &mut current {
+            Some(Section::Server(ix)) => {
+                if let Some(ext) = out.get_mut(*ix) {
+                    match key {
+                        "enabled" => ext.enabled = value != "false",
+                        "command" | "url" => ext.detail = value.trim_matches('"').trim_matches('\'').to_owned(),
+                        _ => {}
+                    }
+                }
             }
+            Some(Section::Plugin(ix)) => {
+                if key == "enabled"
+                    && let Some(ext) = out.get_mut(*ix)
+                {
+                    ext.enabled = value != "false";
+                }
+            }
+            Some(Section::SkillConfig { path, enabled }) => match key {
+                "path" => *path = Some(value.to_owned()),
+                "enabled" => *enabled = value != "false",
+                _ => {}
+            },
+            None => {}
         }
     }
-    out
+    flush_skill(current, &mut disabled_skills);
+    (out, disabled_skills)
+}
+
+#[cfg(test)]
+fn codex_servers(toml: &str) -> Vec<Extension> {
+    codex_config_extensions(toml).0
 }
 
 /// The name and description in the front matter of a `SKILL.md`: `name: x` and
@@ -270,9 +339,35 @@ pub fn list(env: &dyn Environment, harness: &HarnessKind, cwd: Option<&str>) -> 
             }
         }
         HarnessKind::Codex => {
-            let path = env.join(&env.join(&home, ".codex"), "config.toml");
+            let codex = env.join(&home, ".codex");
+            let path = env.join(&codex, "config.toml");
+            let mut disabled_skills = HashSet::new();
             if let Ok(bytes) = env.read(&path, ReadRange::All) {
-                out.extend(codex_servers(&String::from_utf8_lossy(&bytes)));
+                let (extensions, disabled) = codex_config_extensions(&String::from_utf8_lossy(&bytes));
+                out.extend(extensions);
+                disabled_skills = disabled;
+            }
+            let scan_skills = |dir: &str, scope: &'static str, out: &mut Vec<Extension>| {
+                let Ok(entries) = env.read_dir(dir) else { return };
+                let mut found: Vec<Extension> = entries
+                    .iter()
+                    .filter(|entry| entry.is_dir)
+                    .filter(|entry| !entry.path.rsplit(['/', '\\']).next().unwrap_or_default().starts_with('.'))
+                    .filter_map(|entry| {
+                        let bytes = env.read(&env.join(&entry.path, "SKILL.md"), ReadRange::All).ok()?;
+                        let folder = entry.path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
+                        let (name, description) = skill_front(&String::from_utf8_lossy(&bytes)).unwrap_or((folder, String::new()));
+                        let enabled = !disabled_skills.contains(&normalize_skill_path(&entry.path));
+                        Some(Extension { kind: ExtensionKind::Skill, name, scope, enabled, detail: description, toggleable: false })
+                    })
+                    .collect();
+                found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                out.extend(found);
+            };
+            scan_skills(&env.join(&codex, "skills"), "user", &mut out);
+            if let Some(cwd) = cwd {
+                scan_skills(&env.join(&env.join(cwd, ".codex"), "skills"), "project", &mut out);
+                scan_skills(&env.join(&env.join(cwd, ".agents"), "skills"), "project", &mut out);
             }
         }
         HarnessKind::OpenCode => {
@@ -906,6 +1001,13 @@ mod tests {
         assert!(servers[0].enabled, "an `enabled` of a nested table leaves the server on");
         assert_eq!(servers[1].detail, "http://x");
         assert!(!servers[2].enabled);
+
+        let full = "[plugins.\"code-review@openai-bundled\"]\nenabled = true\n[plugins.\"pdf@runtime\"]\nenabled = false\n[[skills.config]]\npath = 'C:\\Users\\u\\.codex\\skills\\off-skill\\SKILL.md'\nenabled = false\n";
+        let (items, disabled) = super::codex_config_extensions(full);
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].kind, items[0].name.as_str(), items[0].enabled), (ExtensionKind::Plugin, "code-review@openai-bundled", true));
+        assert_eq!((items[1].kind, items[1].name.as_str(), items[1].enabled), (ExtensionKind::Plugin, "pdf@runtime", false));
+        assert!(disabled.contains("c:/users/u/.codex/skills/off-skill"));
     }
 
     #[test]

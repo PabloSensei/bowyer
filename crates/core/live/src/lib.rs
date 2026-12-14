@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 mod acp;
 mod claude_ask;
+mod codex_app;
 mod follow;
 mod ide;
 mod kill;
@@ -392,36 +393,8 @@ pub fn command_line(spec: &TurnSpec) -> io::Result<(String, Vec<String>)> {
             "opencode"
         }
         HarnessKind::Codex => {
-            // Options go before `resume`; `-` takes the prompt from standard input. Pictures of
-            // a new session go first: there `--image` takes every value up to the next flag.
-            args.push("exec".into());
-            let images: Vec<String> = spec.attachments.iter().filter(|a| a.image.is_some()).map(|a| a.path.clone()).collect();
-            if spec.session.is_none() {
-                for image in &images {
-                    args.extend(["--image".into(), image.clone()]);
-                }
-            }
-            args.extend(["--json", "--skip-git-repo-check"].map(String::from));
-            if let Some(model) = &spec.model {
-                args.extend(["--model".into(), model.clone()]);
-            }
-            if let Some(effort) = &spec.effort {
-                args.extend(["-c".into(), format!("model_reasoning_effort={effort}")]);
-            }
-            match spec.permission {
-                Permission::Settings => {}
-                // `codex exec` 0.167 has no `--full-auto`: edits in the folder need its sandbox.
-                Permission::AcceptEdits => args.extend(["--sandbox".into(), "workspace-write".into()]),
-                Permission::Bypass => args.push("--dangerously-bypass-approvals-and-sandbox".into()),
-            }
-            if let Some(session) = &spec.session {
-                args.extend(["resume".into(), session.clone()]);
-                // `resume --image` takes one value each.
-                for image in &images {
-                    args.extend(["--image".into(), image.clone()]);
-                }
-            }
-            args.push("-".into());
+            // Session, model, effort, permissions, images and approvals go over JSON-RPC.
+            args.extend(["app-server", "--stdio"].map(String::from));
             "codex"
         }
         HarnessKind::Pi => {
@@ -468,7 +441,7 @@ pub fn command_line(spec: &TurnSpec) -> io::Result<(String, Vec<String>)> {
 /// Whether a harness talks with the window both ways for the whole turn: an ACP agent
 /// (OpenCode, Antigravity) or Pi in RPC mode.
 fn talks_both_ways(harness: &HarnessKind) -> bool {
-    matches!(harness, HarnessKind::OpenCode | HarnessKind::Antigravity | HarnessKind::Pi)
+    matches!(harness, HarnessKind::OpenCode | HarnessKind::Antigravity | HarnessKind::Pi | HarnessKind::Codex)
 }
 
 /// Whether a Claude turn keeps its input open while it runs: for the questions it asks
@@ -745,10 +718,10 @@ pub fn start(spec: TurnSpec) -> io::Result<Turn> {
     let reader = thread::spawn(move || {
         match (harness, acp_stdin) {
             (harness, Some(stdin)) => {
-                let error = if harness == HarnessKind::Pi {
-                    pi_rpc::run_turn(stdin, lines, &reader_spec, &prompt, &reader_sender)
-                } else {
-                    acp::run_turn(stdin, lines, &reader_spec, &prompt, &reader_sender)
+                let error = match harness {
+                    HarnessKind::Pi => pi_rpc::run_turn(stdin, lines, &reader_spec, &prompt, &reader_sender),
+                    HarnessKind::Codex => codex_app::run_turn(stdin, lines, &reader_spec, &prompt, &reader_sender),
+                    _ => acp::run_turn(stdin, lines, &reader_spec, &prompt, &reader_sender),
                 };
                 // The agent would wait for the next prompt: its input is closed now; give it a
                 // moment to finish its writes (the title, the last parts), then end it.
@@ -758,7 +731,6 @@ pub fn start(spec: TurnSpec) -> io::Result<Turn> {
             }
             (HarnessKind::Claude, _) => read_claude(lines, &prompt, &reader_sender, &reader_answers, &reader_tasks),
             (HarnessKind::DeepSeek, _) => read_dsh(lines, &prompt, &reader_sender),
-            (HarnessKind::Codex, _) => read_codex(lines, &prompt, &reader_sender),
             (other, _) => Some(format!("{other} has no live turns")),
         }
     });
@@ -1075,6 +1047,7 @@ fn replay_text(line: &Value) -> Option<String> {
 
 /// One item of `codex exec --json` as a block: the message, the reasoning summary, or a
 /// tool call whose result comes when the item completes.
+#[cfg(test)]
 fn codex_block(item: &Value, done: bool) -> Option<Block> {
     let text = |name: &str| item.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
     let status = text("status");
@@ -1133,6 +1106,7 @@ fn codex_block(item: &Value, done: bool) -> Option<Block> {
 
 /// What Codex says while it tries its model again: `Reconnecting... 2/5 (unexpected status
 /// 401 Unauthorized: ...)`. The last failure comes as a plain `error`, then `turn.failed`.
+#[cfg(test)]
 fn codex_retry(message: &str) -> Option<ApiRetry> {
     let rest = message.strip_prefix("Reconnecting...")?.trim_start();
     let (count, reason) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -1158,6 +1132,7 @@ fn codex_retry(message: &str) -> Option<ApiRetry> {
 /// start, update and complete, `turn.failed` and `error` carry what went wrong, and an
 /// `error` that says `Reconnecting...` is a retry. Checked against Codex 0.172 refused by
 /// its API (no key): its lines were these.
+#[cfg(test)]
 fn read_codex(lines: impl Iterator<Item = String>, prompt: &[Block], sender: &UnboundedSender<LiveEvent>) -> Option<String> {
     let mut turn = Transcript::default();
     turn.entries.push(prompt_entry(prompt, now_ms()));
@@ -1223,11 +1198,13 @@ fn read_codex(lines: impl Iterator<Item = String>, prompt: &[Block], sender: &Un
 }
 
 /// The item ids of the blocks of a live Codex answer, kept in its entry id in order.
+#[cfg(test)]
 fn turn_item_ids(entry: &Entry) -> Vec<String> {
     entry.id.strip_prefix("live-answer:").map(|ids| ids.split(' ').map(str::to_owned).collect()).unwrap_or_default()
 }
 
 /// The entry id with `id` added when it is a new item.
+#[cfg(test)]
 fn encode_ids(ids: &[String], id: &str) -> String {
     let mut all = ids.to_vec();
     if !all.iter().any(|known| known == id) {
@@ -1921,27 +1898,14 @@ mod tests {
     }
 
     #[test]
-    fn codex_options_go_before_resume_and_the_prompt_on_stdin() {
+    fn codex_uses_app_server_stdio() {
         let mut codex = spec(HarnessKind::Codex);
         codex.session = Some("0199a213".into());
-        codex.model = Some("gpt-5-codex".into());
+        codex.model = Some("gpt-6.3-astra".into());
         codex.permission = Permission::AcceptEdits;
         let (program, args) = command_line(&codex).unwrap();
         assert_eq!(program, "codex");
-        assert_eq!(args, ["exec", "--json", "--skip-git-repo-check", "--model", "gpt-5-codex", "--sandbox", "workspace-write", "resume", "0199a213", "-"]);
-        assert_eq!(stdin_payload(&codex), codex.prompt);
-
-        let picture = Attachment { path: "/w/shot.png".into(), image: Some(("image/png".into(), std::sync::Arc::new(vec![1]))) };
-        codex.attachments = vec![picture];
-        let (_, args) = command_line(&codex).unwrap();
-        assert_eq!(&args[args.len() - 3..], ["--image", "/w/shot.png", "-"], "after resume, one value each");
-        codex.session = None;
-        let (_, args) = command_line(&codex).unwrap();
-        assert_eq!(&args[..4], ["exec", "--image", "/w/shot.png", "--json"], "a new session: before any flag, never next to the -");
-        assert_eq!(args.last().unwrap(), "-");
-        codex.effort = Some("high".into());
-        let (_, args) = command_line(&codex).unwrap();
-        assert!(args.windows(2).any(|w| w == ["-c", "model_reasoning_effort=high"]), "{args:?}");
+        assert_eq!(args, ["app-server", "--stdio"]);
     }
 
     #[test]

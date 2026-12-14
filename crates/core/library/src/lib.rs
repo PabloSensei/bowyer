@@ -4,10 +4,12 @@
 //! never written here.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use model::{SessionKey, SessionSummary};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, InterruptHandle, OpenFlags, OptionalExtension, params};
 
 mod tree;
 
@@ -239,6 +241,7 @@ pub struct SshHostRecord {
 
 pub struct Library {
     connection: Connection,
+    path: Option<PathBuf>,
 }
 
 impl Library {
@@ -246,14 +249,19 @@ impl Library {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        Self::with_connection(Connection::open(path)?)
+        Self::with_connection(Connection::open(path)?, Some(path.to_path_buf()))
     }
 
     pub fn in_memory() -> Result<Self> {
-        Self::with_connection(Connection::open_in_memory()?)
+        Self::with_connection(Connection::open_in_memory()?, None)
     }
 
-    fn with_connection(mut connection: Connection) -> Result<Self> {
+    /// Disk path of the SQLite database, or `None` when opened in memory.
+    pub fn db_path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn with_connection(mut connection: Connection, path: Option<PathBuf>) -> Result<Self> {
         // The window and `bowyer mcp` share the file: wait for a lock instead of failing.
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         // Switching a new file to WAL does not wait for a lock by itself.
@@ -283,7 +291,7 @@ impl Library {
             transaction.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
             transaction.commit()?;
         }
-        Ok(Self { connection })
+        Ok(Self { connection, path })
     }
 
     // Summaries --------------------------------------------------------------------------
@@ -432,25 +440,7 @@ impl Library {
     /// Sessions whose title, prompt, folder or text match every word, best first. Words
     /// match as prefixes, so "pars" finds "parser".
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        let words: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|word| !word.is_empty())
-            .map(|word| format!("\"{}\"*", word.replace('"', "")))
-            .collect();
-        if words.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT session_key, title, snippet(search, -1, char(2), char(3), '…', 12)
-             FROM search WHERE search MATCH ?1 ORDER BY bm25(search, 0.0, 8.0, 3.0, 2.0, 1.0) LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![words.join(" AND "), limit as i64], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        })?;
-        Ok(rows
-            .flatten()
-            .filter_map(|(key, title, snippet)| Some(SearchHit { key: SessionKey::decode(&key)?, title, snippet }))
-            .collect())
+        search_on(&self.connection, query, limit)
     }
 
     /// Sessions whose title, prompt, folder or text hold any of the words, the ones that
@@ -740,6 +730,82 @@ impl Library {
     }
 }
 
+/// Cancels a background full-text search when newer typing supersedes it.
+#[derive(Clone, Default)]
+pub struct SearchCancel {
+    cancelled: Arc<AtomicBool>,
+    interrupt: Arc<Mutex<Option<InterruptHandle>>>,
+}
+
+impl SearchCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Aborts an in-flight SQLite search or prevents one about to start.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.interrupt.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.interrupt();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn attach(&self, connection: &Connection) -> bool {
+        let handle = connection.get_interrupt_handle();
+        if let Ok(mut slot) = self.interrupt.lock() {
+            *slot = Some(handle);
+        }
+        // Cancel may arrive while opening the connection; interrupt right away so nothing runs.
+        if self.is_cancelled() {
+            self.cancel();
+            return false;
+        }
+        true
+    }
+}
+
+fn search_on(connection: &Connection, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    let words: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .map(|word| format!("\"{}\"*", word.replace('"', "")))
+        .collect();
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection.prepare(
+        "SELECT session_key, title, snippet(search, -1, char(2), char(3), '…', 12)
+         FROM search WHERE search MATCH ?1 ORDER BY bm25(search, 0.0, 8.0, 3.0, 2.0, 1.0) LIMIT ?2",
+    )?;
+    let rows = statement.query_map(params![words.join(" AND "), limit as i64], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+    })?;
+    Ok(rows
+        .flatten()
+        .filter_map(|(key, title, snippet)| Some(SearchHit { key: SessionKey::decode(&key)?, title, snippet }))
+        .collect())
+}
+
+/// Searches `path` on a dedicated read-only WAL connection so UI actions never block on
+/// background full-text scans, and supports cancelling the query via `cancel`.
+pub fn search_at(path: &Path, query: &str, limit: usize, cancel: &SearchCancel) -> Result<Vec<SearchHit>> {
+    if cancel.is_cancelled() {
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT), None));
+    }
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    connection.busy_timeout(std::time::Duration::from_millis(250))?;
+    if !cancel.attach(&connection) {
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT), None));
+    }
+    search_on(&connection, query, limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,7 +852,7 @@ mod tests {
                 .execute("INSERT INTO search (session_key, title, prompt, cwd, body) VALUES (?1, ?2, '', '/w', '')", params![key, title])
                 .unwrap();
         }
-        let mut library = Library::with_connection(connection).unwrap();
+        let mut library = Library::with_connection(connection, None).unwrap();
         let rows: i64 = library.connection.query_row("SELECT count(*) FROM search", [], |row| row.get(0)).unwrap();
         assert_eq!(rows, 1, "the older twin is gone");
         assert!(library.search("stale", 10).unwrap().is_empty());
@@ -1043,5 +1109,30 @@ mod tests {
         library.set_started(&parent, &["Measure".to_owned(), "Fix".to_owned()]).unwrap();
         library.set_started(&parent, &["Measure".to_owned()]).unwrap();
         assert_eq!(library.started().unwrap(), vec![(parent, "Measure".to_owned())], "the newest list replaces the one before");
+    }
+
+    #[test]
+    fn read_only_search_at_finds_indexed_text_and_respects_cancel() {
+        let path = std::env::temp_dir().join(format!("bowyer-library-search-{}.db", std::process::id()));
+        let mut library = Library::open(&path).unwrap();
+        assert_eq!(library.db_path(), Some(path.as_path()));
+        let item = summary("a", "Async search", "/w/app", 10);
+        library.store_scan("local", "claude", &[item.clone()]).unwrap();
+        library.index_session(&item, "cancelled query leaves sqlite clean").unwrap();
+
+        let active = SearchCancel::new();
+        let hits = search_at(&path, "cancelled", 10, &active).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, item.key);
+
+        let aborted = SearchCancel::new();
+        aborted.cancel();
+        let err = search_at(&path, "cancelled", 10, &aborted).unwrap_err();
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted));
+
+        drop(library);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

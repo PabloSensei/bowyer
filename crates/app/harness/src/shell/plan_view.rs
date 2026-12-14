@@ -68,7 +68,9 @@ impl Shell {
         let Some(account) = self.open_account() else { return };
         let wait = if soon { AGAIN_MS } else { STALE_MS };
         let now = now_ms();
-        if account.1 == HarnessKind::Claude || (account.1 == HarnessKind::Antigravity && self.agy_answers_usage(&account.0, cx)) {
+        if matches!(account.1, HarnessKind::Claude | HarnessKind::Codex)
+            || (account.1 == HarnessKind::Antigravity && self.agy_answers_usage(&account.0, cx))
+        {
             let state = self.plans.entry(account.clone()).or_default();
             if !state.busy && now - state.at_ms >= wait {
                 state.busy = true;
@@ -77,7 +79,9 @@ impl Shell {
         }
         let api = match account.1 {
             HarnessKind::DeepSeek => true,
-            HarnessKind::Claude => matches!(self.plans.get(&account).and_then(|state| state.plan.as_ref()), Some(Plan::Api)),
+            HarnessKind::Claude | HarnessKind::Codex => {
+                matches!(self.plans.get(&account).and_then(|state| state.plan.as_ref()), Some(Plan::Api))
+            }
             _ => false,
         };
         if api {
@@ -178,6 +182,9 @@ impl Shell {
                     Ok(output) => (live::usage::parse_antigravity(&output), None),
                     Err(error) => (Plan::Unknown(model::shorten(&error.to_string(), 200)), None),
                 };
+            }
+            if harness == HarnessKind::Codex {
+                return live::usage::probe_codex(&*env, folder.as_deref());
             }
             let request = live::usage::claude_request();
             let (program, args) = live::usage::claude_command(local);
@@ -281,7 +288,7 @@ impl Shell {
         let plan = self.plans.get(&account);
         let month = self.months.get(&account);
         let body: AnyElement = match account.1 {
-            HarnessKind::Claude | HarnessKind::Antigravity => match plan.and_then(|state| state.plan.as_ref()) {
+            HarnessKind::Claude | HarnessKind::Codex | HarnessKind::Antigravity => match plan.and_then(|state| state.plan.as_ref()) {
                 None => muted(t("loading"), &theme),
                 Some(Plan::Unknown(error)) => div()
                     .flex()
@@ -347,8 +354,8 @@ impl Shell {
             .child("↻")
             .tooltip(|_, cx| tooltip(t("plan.refresh"), None, cx))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.look_at_plan(true, cx)));
-        // Who Claude Code runs as on this machine, under the plan.
-        let login = (account.1 == HarnessKind::Claude)
+        // Who the harness runs as on this machine, under the plan.
+        let login = matches!(account.1, HarnessKind::Claude | HarnessKind::Codex)
             .then(|| self.plans.get(&account).and_then(|state| state.account.as_ref()))
             .flatten()
             .map(|login| [login.method.clone(), login.email.clone().or_else(|| login.organization.clone())].into_iter().flatten().collect::<Vec<_>>().join(" · "))

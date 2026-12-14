@@ -178,7 +178,10 @@ pub fn window_of(model: &str) -> Option<u64> {
     if model.starts_with("claude") {
         return Some(200_000);
     }
-    if model.starts_with("gpt-5") || model.contains("codex") {
+    if model.starts_with("gpt-6.2-sol") || model.starts_with("gpt-6.1-sol") || model.starts_with("gpt-6.1-terra") {
+        return Some(500_000);
+    }
+    if model.starts_with("gpt-6") || model.starts_with("gpt-5") || model.contains("codex") {
         return Some(272_000);
     }
     // DeepSeek has a window of a million tokens; Gemini's is exactly a million, and
@@ -265,6 +268,8 @@ mod tests {
         assert_eq!(window_of("Gemini 4 Neon (High)"), Some(1_000_000));
         assert_eq!(window_of("gemini-2.5-flash"), Some(1_000_000));
         assert_eq!(window_of("deepseek-v4.1-flash"), Some(1_048_576));
+        assert_eq!(window_of("gpt-6.3-astra"), Some(272_000));
+        assert_eq!(window_of("gpt-6.2-sol"), Some(500_000));
     }
 
     #[test]

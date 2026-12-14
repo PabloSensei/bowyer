@@ -140,7 +140,8 @@ fn family(model: &str) -> Option<(Price, CacheKind)> {
         return Some((price, CacheKind::AutomaticShort));
     }
     let openai = |price| Some((price, CacheKind::AutomaticShort));
-    let table: [(&str, Price); 9] = [
+    let table: [(&str, Price); 13] = [
+        ("gpt-6.3-astra", Price::new(8.0, 40.0, 10.0, 20.0, 0.40)),
         ("gpt-6.2-astra", Price::new(8.0, 40.0, 10.0, 20.0, 0.40)),
         ("gpt-6.2-sol", Price::new(2.0, 10.0, 2.5, 5.0, 0.10)),
         ("gpt-6.1-sol", Price::new(2.0, 10.0, 2.5, 5.0, 0.10)),
@@ -148,6 +149,9 @@ fn family(model: &str) -> Option<(Price, CacheKind)> {
         ("gpt-6-astra", Price::new(10.0, 50.0, 12.5, 25.0, 1.0)),
         ("gpt-6-sol", Price::new(2.0, 10.0, 2.5, 5.0, 0.20)),
         ("gpt-6-luna", Price::new(0.10, 0.50, 0.125, 0.25, 0.01)),
+        ("gpt-5.6-sol", Price::new(2.0, 10.0, 2.5, 5.0, 0.20)),
+        ("gpt-5.6-terra", Price::new(1.0, 5.0, 1.25, 2.5, 0.05)),
+        ("gpt-5.6-luna", Price::new(0.10, 0.50, 0.125, 0.25, 0.01)),
         ("gpt-5.5", Price::new(5.0, 30.0, 5.0, 5.0, 0.50)),
         ("gpt-5.3-codex", Price::new(1.75, 14.0, 1.75, 1.75, 0.175)),
     ];

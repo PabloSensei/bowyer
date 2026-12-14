@@ -6,11 +6,12 @@
 
 use std::time::{Duration, Instant};
 
+use model::SessionKey;
 use ui_kit::prelude::*;
 use ui_kit::*;
 
-use super::{Shell, session_title};
 use super::update_view::PendingUpdate;
+use super::{Shell, session_title};
 use crate::i18n::t;
 
 /// How long the window waits for the stopped turns before it quits anyway.
@@ -41,39 +42,85 @@ pub(super) fn run_at_work(finished: bool, resting: bool, background: bool) -> bo
     !finished && (!resting || background)
 }
 
+/// A terminal that was busy when the close dialog opened, with its owner session and tab id
+/// so the user can jump straight to it from the dialog.
+#[derive(Clone)]
+pub(super) struct BusyTerminal {
+    owner: Option<SessionKey>,
+    terminal: EntityId,
+    label: String,
+}
+
 /// The question shown before quitting; `stopping` once the user chose to quit.
 #[derive(Default)]
 pub(super) struct QuitAsk {
     stopping: bool,
     /// Nothing went on: everything stops without a question.
     silent: bool,
-    /// The terminals where something went on when the question came, by title.
-    terminals: Vec<String>,
+    /// The terminals where something went on when the question came, with jump targets.
+    terminals: Vec<BusyTerminal>,
     /// The update that goes in once everything has stopped, when installing it asked.
     update: Option<PendingUpdate>,
 }
 
+#[derive(Clone)]
+enum QuitItemTarget {
+    Session(SessionKey),
+    Terminal { owner: Option<SessionKey>, terminal: EntityId },
+}
+
+pub(super) fn quit_title_text(renamed: Option<&str>, harness_title: Option<String>, fallback: &str) -> String {
+    renamed
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        .or(harness_title)
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
 impl Shell {
-    /// The titles of the sessions whose turns are at work: those that answered too while a
-    /// command or an agent of theirs runs in the background (named after the title), not
-    /// those whose harness only waits (for a wakeup, or for nothing).
-    fn running_turns(&self) -> Vec<String> {
+    /// The Bowyer name the user gave the session when renamed, otherwise the harness title.
+    fn quit_session_title(&self, key: &SessionKey) -> String {
+        quit_title_text(
+            self.placements.get(key).and_then(|placement| placement.title.as_deref()),
+            self.summary(key).map(session_title),
+            t("new_session"),
+        )
+    }
+
+    /// The running sessions' Bowyer titles (renamed title when set) and keys: those whose
+    /// turns are at work, plus those that answered while a command or agent runs on.
+    fn running_turns(&self) -> Vec<(SessionKey, String)> {
         self.runs
             .iter()
             .filter(|run| run_at_work(run.finished, run.resting, !run.background.is_empty()))
             .map(|run| {
-                let title = self.summary(&run.key).map_or_else(|| t("new_session").to_owned(), session_title);
-                match run.background.first().filter(|_| run.resting) {
+                let title = self.quit_session_title(&run.key);
+                let label = match run.background.first().filter(|_| run.resting) {
                     Some((task, _)) => format!("{title} · {}", task.description),
                     None => title,
-                }
+                };
+                (run.key.clone(), label)
             })
             .collect()
     }
 
-    /// The titles of the terminals where something goes on. Reads the process table.
-    fn busy_terminals(&self, cx: &App) -> Vec<String> {
-        self.terminals.iter().map(|term| term.read(cx)).filter(|term| term.busy()).map(|term| term.title().to_owned()).collect()
+    /// The busy terminals when asking to quit, prefixed with their owning session's Bowyer
+    /// title when attached to a session. Reads the process table.
+    fn busy_terminals(&self, cx: &App) -> Vec<BusyTerminal> {
+        self.terminals
+            .iter()
+            .filter_map(|view| {
+                let term = view.read(cx);
+                term.busy().then(|| {
+                    let owner = term.owner.clone();
+                    let label = match &owner {
+                        Some(key) => format!("{} · {}", self.quit_session_title(key), term.title()),
+                        None => term.title().to_owned(),
+                    };
+                    BusyTerminal { owner, terminal: view.entity_id(), label }
+                })
+            })
+            .collect()
     }
 
     /// Whether a turn's harness or a terminal's program still runs, at work or not.
@@ -136,6 +183,31 @@ impl Shell {
         cx.notify();
     }
 
+    /// Cancels closing and jumps directly to a running session or busy terminal from the list.
+    fn jump_from_quit(&mut self, target: QuitItemTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_quit(cx);
+        self.mission = None;
+        self.settings = None;
+        match target {
+            QuitItemTarget::Session(key) => {
+                self.open_session(key, cx);
+                self.show_selected_in_tree();
+            }
+            QuitItemTarget::Terminal { owner, terminal } => {
+                if let Some(key) = owner.clone() {
+                    self.open_session(key, cx);
+                    self.show_selected_in_tree();
+                }
+                self.terminal_shown.insert(owner.clone());
+                self.active_terminal.insert(owner, terminal);
+                if let Some(ix) = self.terminals.iter().position(|view| view.entity_id() == terminal) {
+                    self.terminals[ix].read(cx).focus_handle().focus(window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Stops every turn and terminal, waits until the turns have ended, then quits, or
     /// installs the update the question was for (which quits).
     fn stop_all_and_quit(&mut self, cx: &mut Context<Self>) {
@@ -178,16 +250,60 @@ impl Shell {
     pub(super) fn render_quit_ask(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ask = self.quit_ask.as_ref().filter(|ask| !ask.silent)?;
         let theme = *cx.global::<Theme>();
-        let turns = self.running_turns();
-        let terminals = ask.terminals.clone();
-        let list = |title: &str, names: Vec<String>| {
-            (!names.is_empty()).then(|| {
+        let stopping = ask.stopping;
+        let turns: Vec<(String, QuitItemTarget)> = self
+            .running_turns()
+            .into_iter()
+            .map(|(key, label)| (label, QuitItemTarget::Session(key)))
+            .collect();
+        let terminals: Vec<(String, QuitItemTarget)> = ask
+            .terminals
+            .iter()
+            .cloned()
+            .map(|term| (term.label, QuitItemTarget::Terminal { owner: term.owner, terminal: term.terminal }))
+            .collect();
+        let list = |section: &'static str, title: &str, items: Vec<(String, QuitItemTarget)>| {
+            (!items.is_empty()).then(|| {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_size(px(12.)).text_color(theme.text_muted).child(title.replace("{n}", &names.len().to_string())))
-                    .children(names.into_iter().take(8).map(|name| div().text_size(px(12.5)).truncate().child(format!("•  {name}"))))
+                    .gap(px(4.))
+                    .child(div().text_size(px(12.)).text_color(theme.text_muted).child(title.replace("{n}", &items.len().to_string())))
+                    .children(items.into_iter().take(8).enumerate().map(|(ix, (label, target))| {
+                        let row = div()
+                            .id((section, ix))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .child(div().flex_1().min_w_0().text_size(px(12.5)).truncate().child(format!("•  {label}")));
+                        if stopping {
+                            row.into_any_element()
+                        } else {
+                            row.cursor_pointer()
+                                .hover(|style| style.bg(theme.hover))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(t("path.open")),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.jump_from_quit(target.clone(), window, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .into_any_element()
+                        }
+                    }))
             })
         };
         let button = |id: &'static str, label: &str, danger: bool| {
@@ -241,8 +357,8 @@ impl Shell {
                         .when(ask.update.is_some(), |this| {
                             this.child(div().text_size(px(12.5)).text_color(theme.text_secondary).child(t("quit.update")))
                         })
-                        .children(list(t("quit.turns"), turns))
-                        .children(list(t("quit.terminals"), terminals))
+                        .children(list("quit-turn", t("quit.turns"), turns))
+                        .children(list("quit-term", t("quit.terminals"), terminals))
                         .child(actions),
                 )
                 .into_any_element(),
@@ -254,7 +370,14 @@ impl Shell {
 mod tests {
     use std::time::Duration;
 
-    use super::{run_at_work, terminal_busy};
+    use super::{quit_title_text, run_at_work, terminal_busy};
+
+    #[test]
+    fn quit_dialog_prefers_bowyer_rename_over_harness_title() {
+        assert_eq!(quit_title_text(Some("Checkout v2"), Some("Raw prompt".into()), "New"), "Checkout v2");
+        assert_eq!(quit_title_text(None, Some("Raw prompt".into()), "New"), "Raw prompt");
+        assert_eq!(quit_title_text(None, None, "New"), "New");
+    }
 
     #[test]
     fn a_turn_is_at_work_until_it_rests_with_nothing_in_the_background() {

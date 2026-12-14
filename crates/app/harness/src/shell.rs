@@ -807,7 +807,7 @@ fn model_presets(harness: &HarnessKind) -> &'static [Option<&'static str>] {
 fn effort_presets(harness: &HarnessKind) -> &'static [Option<&'static str>] {
     match harness {
         HarnessKind::Claude => &[None, Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")],
-        HarnessKind::Codex => &[None, Some("minimal"), Some("low"), Some("medium"), Some("high")],
+        HarnessKind::Codex => &[None, Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")],
         // Pi's thinking levels (`--thinking`), clamped by Pi to what the model can.
         HarnessKind::Pi => &[None, Some("off"), Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")],
         _ => &[],
@@ -946,12 +946,17 @@ pub struct Shell {
 
     search: TextField,
     search_focus: FocusHandle,
+    search_db_path: Option<PathBuf>,
     hits: Option<Vec<SearchHit>>,
     /// The order a model ranked the results of a query in: the same query searched again
     /// (after a scan, say) keeps it.
     ranked: Option<(String, Vec<SessionKey>)>,
     /// The number of the latest search: an older one that finishes later is dropped.
     search_seq: u64,
+    /// Cancels the in-flight FTS5 query when newer keystrokes arrive.
+    search_cancel: Option<library::SearchCancel>,
+    /// True while a typed query is waiting on debounce or running in the background.
+    search_pending: bool,
     /// The bar that finds text in the open conversation, Ctrl+F.
     find_bar: find_bar::FindBar,
 
@@ -1239,6 +1244,7 @@ impl Shell {
         let templates = templates::parse_templates(library.setting(templates::SETTING).as_deref());
         let catalog = ThemeCatalog::load(&settings_dir);
         launch::set_local_shell(library.setting("terminal.shell").filter(|line| !line.is_empty()));
+        let search_db_path = library.db_path().map(std::path::Path::to_path_buf);
         let mut shell = Self {
             library: Arc::new(Mutex::new(library)),
             envs,
@@ -1270,9 +1276,12 @@ impl Shell {
             scans_running: HashSet::new(),
             search: TextField::from_text(""),
             search_focus: cx.focus_handle(),
+            search_db_path,
             hits: None,
             ranked: None,
             search_seq: 0,
+            search_cancel: None,
+            search_pending: false,
             find_bar: find_bar::FindBar::new(cx.focus_handle()),
             renaming: None,
             rename_focus: cx.focus_handle(),
@@ -1560,8 +1569,8 @@ impl Shell {
         self.folders = folders;
         self.placements = placements;
         // A search that is open finds the sessions the scan just brought.
-        if !self.search.text.trim().is_empty() {
-            self.start_search(cx);
+        if !self.search.text.trim().is_empty() && !self.search_pending {
+            self.start_search(true, cx);
         }
         self.rebuild_rows();
         if self.scanning == 0 {
@@ -1761,7 +1770,7 @@ impl Shell {
         if self.hits.is_some() || !self.search.text.is_empty() {
             // Back from the search, the tree shows the selected session by itself.
             self.search = TextField::from_text("");
-            self.start_search(cx);
+            self.start_search(true, cx);
         } else {
             self.show_selected_in_tree();
         }
@@ -3023,16 +3032,33 @@ impl Shell {
     }
 
     fn search_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mut immediate = false;
         match event.keystroke.key.as_str() {
             "escape" => {
                 self.search = TextField::from_text("");
                 self.focus.focus(window, cx);
+                immediate = true;
             }
-            "enter" | "down" => {
+            "enter" => {
+                if !self.search_pending
+                    && let Some(Row { kind: TreeNodeKind::Session(key), .. }) = self.rows.first().cloned()
+                {
+                    self.mission = None;
+                    self.open_session(key, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                immediate = true;
+            }
+            "down" => {
                 if let Some(Row { kind: TreeNodeKind::Session(key), .. }) = self.rows.first().cloned() {
                     self.mission = None;
                     self.open_session(key, cx);
                 }
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
             _ => {
                 if !self.search.key_with_clipboard(event, false, cx) {
@@ -3040,19 +3066,23 @@ impl Shell {
                 }
             }
         }
-        self.start_search(cx);
+        self.start_search(immediate, cx);
         cx.stop_propagation();
         cx.notify();
     }
 
-    /// Searches the library for the text of the search field in the background: the
-    /// library may be busy storing a scan, and typing must not wait for it. The results
-    /// shown stay until the new ones come.
-    fn start_search(&mut self, cx: &mut Context<Self>) {
+    /// Searches the library asynchronously without blocking the UI thread or locking the shared
+    /// library mutex: rapid typing is debounced, and any in-flight SQLite query is cancelled
+    /// via `SearchCancel` when a new keystroke arrives. Shown results stay until fresh ones land.
+    fn start_search(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.search_seq += 1;
         let seq = self.search_seq;
+        if let Some(prev) = self.search_cancel.take() {
+            prev.cancel();
+        }
         let query = self.search.text.trim().to_owned();
         if query.is_empty() {
+            self.search_pending = false;
             let searched = self.hits.take().is_some();
             self.rebuild_rows();
             // Back from the search, the tree shows the session opened from it.
@@ -3061,13 +3091,41 @@ impl Shell {
             }
             return;
         }
+        let cancel = library::SearchCancel::new();
+        self.search_cancel = Some(cancel.clone());
+        self.search_pending = true;
         let library = self.library.clone();
+        let db_path = self.search_db_path.clone();
         let asked = query.clone();
-        let task = cx.background_spawn(async move { library.lock().ok().and_then(|lib| lib.search(&asked, 200).ok()).unwrap_or_default() });
         cx.spawn(async move |this, cx| {
-            let mut hits = task.await;
+            if !immediate {
+                cx.background_executor().timer(std::time::Duration::from_millis(180)).await;
+                let still_current = this.read_with(cx, |this, _| this.search_seq == seq).unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+            }
+            let hits = cx
+                .background_spawn(async move {
+                    if let Some(path) = db_path {
+                        library::search_at(&path, &asked, 200, &cancel).ok()
+                    } else {
+                        library.lock().ok().and_then(|lib| lib.search(&asked, 200).ok())
+                    }
+                })
+                .await;
+            let Some(mut hits) = hits else {
+                let _ = this.update(cx, |this, cx| {
+                    if this.search_seq == seq {
+                        this.search_pending = false;
+                        cx.notify();
+                    }
+                });
+                return;
+            };
             this.update(cx, |this, cx| {
                 if this.search_seq == seq {
+                    this.search_pending = false;
                     if let Some((ranked, order)) = &this.ranked
                         && *ranked == query
                     {
@@ -3703,6 +3761,7 @@ impl Shell {
                     .flex_1()
                     .items_center()
                     .min_w_0()
+                    .h(px(20.))
                     .overflow_hidden()
                     .when(self.search.text.is_empty(), |this| {
                         this.child(
@@ -3710,6 +3769,9 @@ impl Shell {
                                 .absolute()
                                 .left_0()
                                 .top_0()
+                                .h_full()
+                                .flex()
+                                .items_center()
                                 .whitespace_nowrap()
                                 .text_color(theme.text_muted)
                                 .child(format!("{}  ·  Ctrl+K", t("search"))),
@@ -3719,6 +3781,9 @@ impl Shell {
                         this.children(text_field_children(&self.search, theme.text, theme.text, text_selection(&theme), theme.caret, 16., focused))
                     }),
             )
+            .when(self.search_pending && !self.search.text.trim().is_empty(), |this| {
+                this.child(div().flex_none().text_size(px(12.)).text_color(theme.text_muted).child("…"))
+            })
             .when(!self.search.text.is_empty(), |this| {
                 this.child(
                     div()
@@ -3736,7 +3801,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.search = TextField::from_text("");
                             this.search_focus.focus(window, cx);
-                            this.start_search(cx);
+                            this.start_search(true, cx);
                             cx.stop_propagation();
                             cx.notify();
                         })),

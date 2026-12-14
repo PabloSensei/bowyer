@@ -1576,7 +1576,7 @@ impl Shell {
                                     })
                                     .child(div().text_size(px(13.)).child(item.text.clone())),
                             )
-                            .child(div().flex().flex_wrap().gap(px(6.)).children(chips))
+                            .when(!item.choices.is_empty(), |this| this.child(div().flex().flex_wrap().gap(px(6.)).children(chips)))
                             .child(self.own_answer_field(ask, ix, q, window, theme, cx))
                     });
                     let questions: Vec<AnyElement> = questions.map(IntoElement::into_any_element).collect();
@@ -2373,10 +2373,10 @@ mod tests {
     /// cycling its two presets would replace the model picked from that list.
     #[test]
     fn the_model_command_opens_the_list_of_a_harness_that_has_one() {
-        for harness in [HarnessKind::OpenCode, HarnessKind::Antigravity, HarnessKind::Pi] {
+        for harness in [HarnessKind::OpenCode, HarnessKind::Codex, HarnessKind::Antigravity, HarnessKind::Pi] {
             assert!(opens_model_list(&harness), "{harness:?} lists its models");
         }
-        for harness in [HarnessKind::Claude, HarnessKind::Codex] {
+        for harness in [HarnessKind::Claude, HarnessKind::DeepSeek] {
             assert!(!opens_model_list(&harness), "{harness:?} cycles its presets");
         }
     }
