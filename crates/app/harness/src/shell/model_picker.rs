@@ -24,6 +24,18 @@ const SHOWN: usize = 300;
 /// the provider shown beside it.
 type Row = (Option<String>, String, Option<String>);
 
+fn run_model_list(shared: &dyn envs::Environment, program: &str, args: &[&str]) -> std::io::Result<String> {
+    if shared.id().is_local() {
+        let (path, prefix) = live::resolve_program(program).ok_or_else(|| std::io::Error::other(format!("{program} is not installed")))?;
+        let args: Vec<&str> = prefix.iter().map(String::as_str).chain(args.iter().copied()).collect();
+        shared.run(&path.to_string_lossy(), &args, None)
+    } else {
+        // The host's login shell finds the harness, as for its turns.
+        let line = format!("{program} {}", args.join(" "));
+        shared.run("sh", &["-c", &format!("exec \"${{SHELL:-sh}}\" -lc '{line}'")], None)
+    }
+}
+
 impl Shell {
     /// Whether the composer's model list of `harness` is the searchable one.
     pub(super) fn lists_models(harness: &HarnessKind) -> bool {
@@ -42,14 +54,11 @@ impl Shell {
         let task = cx.background_spawn(async move {
             // A probe of Antigravity must not open the window its own updater would.
             let _quiet = (harness == HarnessKind::Antigravity).then(|| super::antigravity::without_update_check(&*shared)).flatten();
-            let output = if shared.id().is_local() {
-                let (path, prefix) = live::resolve_program(program).ok_or_else(|| std::io::Error::other(format!("{program} is not installed")))?;
-                let args: Vec<&str> = prefix.iter().map(String::as_str).chain(args.iter().copied()).collect();
-                shared.run(&path.to_string_lossy(), &args, None)?
-            } else {
-                // The host's login shell finds the harness, as for its turns.
-                let line = format!("{program} {}", args.join(" "));
-                shared.run("sh", &["-c", &format!("exec \"${{SHELL:-sh}}\" -lc '{line}'")], None)?
+            let output = match run_model_list(&*shared, program, args) {
+                Ok(output) => output,
+                // OpenCode 1.x does not know `--standalone`; fall back cleanly if rejected.
+                Err(_) if harness == HarnessKind::OpenCode => run_model_list(&*shared, program, &["models"])?,
+                Err(error) => return Err(error),
             };
             Ok::<_, std::io::Error>(parse_models(&harness, &output))
         });

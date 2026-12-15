@@ -441,6 +441,8 @@ pub fn parse_v2(rows: &[V2Row], parts: &HashMap<String, Vec<Value>>, model: Opti
             "compaction" => {
                 let text = value.get("summary").and_then(Value::as_str).unwrap_or("").to_owned();
                 transcript.entries.push(entry(Role::User, vec![Block::Text { text }], true));
+                // Pre-compaction call tokens no longer reflect the active context window.
+                transcript.last_usage = None;
             }
             "system" | "synthetic" => {
                 let text = value
@@ -825,6 +827,24 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "Old one");
         assert_eq!(sessions[0].model, None);
+    }
+
+    #[test]
+    fn compaction_clears_stale_last_usage() {
+        let rows = vec![
+            V2Row { id: "m1".into(), kind: "user".into(), data: r#"{"text":"hi"}"#.into(), created: 10 },
+            V2Row {
+                id: "m2".into(),
+                kind: "assistant".into(),
+                data: r#"{"content":[{"type":"text","text":"ok"}],"tokens":{"input":9000,"output":50,"reasoning":0,"cache":{"read":5000,"write":0}}}"#.into(),
+                created: 20,
+            },
+            V2Row { id: "m3".into(), kind: "compaction".into(), data: r#"{"summary":"Compacted goal"}"#.into(), created: 30 },
+        ];
+        let transcript = parse_v2(&rows, &HashMap::new(), Some("deepseek-v4.1-flash".into()));
+        assert_eq!(transcript.last_usage, None);
+        assert!(transcript.entries.last().is_some_and(|e| e.compact_summary));
+        assert_eq!(transcript.total_usage.input, 9000);
     }
 }
 

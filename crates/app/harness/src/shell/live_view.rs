@@ -640,10 +640,15 @@ impl Shell {
         cx.notify();
     }
 
-    /// Compacts the open session. Claude Code and Antigravity run `/compact` as a turn here,
-    /// so the summary shows in the conversation; other harnesses get a terminal with their
-    /// own command. The typed draft and the attachments stay. A draft of the harness has no
-    /// history yet, so there is nothing to compact.
+    /// Whether `/compact` runs directly in the window as a turn instead of opening a terminal.
+    pub(super) fn compacts_in_window(harness: &HarnessKind) -> bool {
+        matches!(harness, HarnessKind::Claude | HarnessKind::Antigravity | HarnessKind::OpenCode)
+    }
+
+    /// Compacts the open session. Claude Code, Antigravity and OpenCode run `/compact` as a
+    /// turn here, so the summary shows in the conversation; other harnesses get a terminal
+    /// with their own command. The typed draft and the attachments stay. A draft of the
+    /// harness has no history yet, so there is nothing to compact.
     pub(super) fn compact(&mut self, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
         let summary = open.summary.clone();
@@ -652,7 +657,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        if !matches!(summary.key.harness, HarnessKind::Claude | HarnessKind::Antigravity) {
+        if !Self::compacts_in_window(&summary.key.harness) {
             if let Some(env) = self.env_for(&summary.key.env) {
                 let result = crate::launch::compact_in_terminal(&*env, &summary);
                 self.report(result, cx);
@@ -2517,6 +2522,14 @@ mod tests {
         assert_eq!(history_model(&HarnessKind::OpenCode, "some-other-model"), None, "OpenCode needs its provider");
         assert_eq!(history_model(&HarnessKind::Codex, "gpt-5.5-codex").as_deref(), Some("gpt-5.5-codex"));
         assert_eq!(history_model(&HarnessKind::Codex, " "), None);
+    }
+
+    #[test]
+    fn opencode_compacts_in_window() {
+        assert!(super::Shell::compacts_in_window(&HarnessKind::Claude));
+        assert!(super::Shell::compacts_in_window(&HarnessKind::Antigravity));
+        assert!(super::Shell::compacts_in_window(&HarnessKind::OpenCode));
+        assert!(!super::Shell::compacts_in_window(&HarnessKind::Codex));
     }
 }
 

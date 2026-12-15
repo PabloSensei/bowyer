@@ -161,7 +161,7 @@ And more:
 - **Recent sessions on top.** Under the pinned ones, the sessions at work last (5 by default, or 3, 10, 20 or none in Settings), each still in its place in the tree too.
 - **Keeps the prompt cache while you are away, when it pays.** Turn it on for a Claude Code session in its cost panel (or for all in Settings): it starts warming right away with a live ping countdown and pings the session shortly before the cache expires with a call that only reads the cache and stops before answering, for as long as pings cost less than coming back cold would; then it compacts the session if that pays, or lets the cache go.
 - **Answer with a click.** When an answer ends with a question, buttons over the composer offer its options, or yes and no; the first shows greyed in the empty field and Tab puts it there. They come from the answer's own text, for every harness, with no extra model call.
-- **Export and compact.** Export any session to Markdown from its menu or `/export` with folded tool calls, and run `/compact` in-window for both Claude Code and Antigravity.
+- **Export and compact.** Export any session to Markdown from its menu or `/export` with folded tool calls, and run `/compact` in-window for Claude Code, OpenCode and Antigravity.
 - **Updates itself** from a signed feed: it checks on start and twice a day, and installs only when you click.
 
 ## Install

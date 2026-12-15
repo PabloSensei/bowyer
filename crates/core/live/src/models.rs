@@ -1,7 +1,8 @@
-//! The models a harness offers, as its own command lists them: `opencode models`
-//! (`provider/model` a line), `agy models` (`id<TAB>label` a line, after a line of
-//! progress) and `pi --list-models` (a table: provider, model, context…). The window asks
-//! once per environment and harness, and searches the list as the user types.
+//! The models a harness offers, as its own command lists them: `opencode models --standalone`
+//! (`provider/model` a line, without waking OpenCode 2's shared background service),
+//! `codex debug models`, `agy models` (`id<TAB>label` a line, after a line of progress)
+//! and `pi --list-models` (a table: provider, model, context…). The window asks once per
+//! environment and harness, and searches the list as the user types.
 
 use model::HarnessKind;
 use serde_json::Value;
@@ -22,7 +23,7 @@ pub struct ModelEntry {
 /// command. None of them starts a model.
 pub fn list_command(harness: &HarnessKind) -> Option<(&'static str, &'static [&'static str])> {
     match harness {
-        HarnessKind::OpenCode => Some(("opencode", &["models"])),
+        HarnessKind::OpenCode => Some(("opencode", &["models", "--standalone"])),
         HarnessKind::Codex => Some(("codex", &["debug", "models"])),
         HarnessKind::Antigravity => Some(("agy", &["models"])),
         HarnessKind::Pi => Some(("pi", &["--list-models"])),
@@ -133,5 +134,10 @@ mod tests {
         assert!(matches(&entry, "acme CODER"));
         assert!(matches(&entry, ""));
         assert!(!matches(&entry, "acme gemini"));
+    }
+
+    #[test]
+    fn opencode_model_list_avoids_background_service() {
+        assert_eq!(list_command(&HarnessKind::OpenCode), Some(("opencode", ["models", "--standalone"].as_slice())));
     }
 }
