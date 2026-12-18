@@ -1745,6 +1745,7 @@ impl Shell {
             LiveEvent::Finished { ok, error } => {
                 let stopped = live.stopped;
                 live.finished = true;
+                self.harness_notice = None;
                 live.retry = None;
                 // Questions left open are cancelled with their senders.
                 live.asks.clear();

@@ -72,6 +72,12 @@ impl TransferDialog {
     pub(super) fn has_key_focus(&self, window: &Window) -> bool {
         self.focus.is_focused(window) || self.model_focus.is_focused(window) || self.note_focus.is_focused(window)
     }
+
+    pub(super) fn set_error(&mut self, message: String) {
+        if !matches!(self.stage, TransferStage::Compacting { .. }) {
+            self.stage = TransferStage::Error(message);
+        }
+    }
 }
 
 /// Prompt sent to the source session when compacting via Stage 1.

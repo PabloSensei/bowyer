@@ -388,6 +388,35 @@ impl Shell {
                 icon_button("settings-close", "general/close", t("settings.close"), Some("Esc".into()), &theme)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_settings(cx))),
             );
+        let notice = (page == SettingsPage::Harnesses).then(|| self.harness_notice.clone()).flatten().map(|(text, jump)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .mx(px(24.))
+                .mt(px(14.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(theme.island_bg)
+                .border_1()
+                .border_color(theme.warning_mark)
+                .text_size(px(12.5))
+                .child(div().flex_none().size(px(8.)).rounded_full().bg(theme.warning_mark))
+                .child(div().flex_1().min_w_0().text_color(theme.text).child(text))
+                .when_some(jump, |this, key| {
+                    this.child(button("settings-notice-open", t("path.open"), &theme).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| this.jump_to_busy_session(key.clone(), cx),
+                    )))
+                })
+                .child(
+                    icon_button("settings-notice-close", "general/close", t("settings.close"), None, &theme)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.harness_notice = None;
+                            cx.notify();
+                        })),
+                )
+        });
         let content = div()
             .id("settings-body")
             .flex_1()
@@ -422,7 +451,7 @@ impl Shell {
                     .shadow(popup_shadow(&theme))
                     .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx: &mut App| cx.stop_propagation())
                     .child(nav)
-                    .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(header).child(content)),
+                    .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(header).children(notice).child(content)),
             )
             .into_any_element()
     }
@@ -730,9 +759,24 @@ impl Shell {
 
     fn settings_harnesses(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let harnesses = super::new_session::HARNESSES;
-        self.want_versions(&model::EnvId::local(), false, cx);
+        let local = model::EnvId::local();
+        self.want_versions(&local, false, cx);
         self.watch_missing_harnesses(cx);
-        let mut blocks: Vec<AnyElement> = harnesses
+        let checking = self.versions_busy(&local);
+        let check_label = if checking { t("harness.checking") } else { t("menu.check_versions") };
+        let mut blocks: Vec<AnyElement> = vec![
+            div()
+                .flex()
+                .justify_end()
+                .child(
+                    button("settings-harnesses-check", check_label, theme)
+                        .when(!checking, |this| {
+                            this.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_versions(&model::EnvId::local(), cx)))
+                        }),
+                )
+                .into_any_element(),
+        ];
+        blocks.extend(harnesses
             .into_iter()
             .map(|harness| {
                 let found = find_program(harness_program(&harness));
@@ -754,16 +798,31 @@ impl Shell {
                     _ => "model-deepseek",
                 };
                 let chooser = harness.clone();
+                let version = self.version_mark(
+                    &model::EnvId::local(),
+                    &harness,
+                    SharedString::from(format!("settings-update-{}", harness.id())),
+                    true,
+                    true,
+                    cx,
+                );
                 let mut block = group(harness.label(), theme).child(row(
                     t("settings.program"),
                     None,
                     div()
-                        .max_w(px(360.))
-                        .truncate()
-                        .font_family(MONO)
-                        .text_size(px(12.))
-                        .text_color(if found.is_some() { theme.text_secondary } else { theme.warning_mark })
-                        .child(place)
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .children(version)
+                        .child(
+                            div()
+                                .max_w(px(300.))
+                                .truncate()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(if found.is_some() { theme.text_secondary } else { theme.warning_mark })
+                                .child(place),
+                        )
                         .into_any_element(),
                     theme,
                 ));
@@ -776,8 +835,7 @@ impl Shell {
                     ));
                 }
                 block.into_any_element()
-            })
-            .collect();
+            }));
         let shared = extensions::SharedSettings::from_setting(self.lib().setting("claude.shared_settings").as_deref());
         let values = choices(
             "shared-settings",

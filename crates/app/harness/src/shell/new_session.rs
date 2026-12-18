@@ -62,7 +62,7 @@ pub(super) struct NewSession {
     path: TextField,
     /// Narrows the projects shown to those whose name or root has what it says.
     filter: TextField,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     /// The start being checked, by its number: its answer opens a draft only while this
     /// dialog still waits for that very start (not after Cancel, nor in a dialog opened again).
     busy: Option<u64>,
@@ -701,6 +701,29 @@ impl Shell {
             cx.notify();
         }));
 
+        let check_env = env_id.clone();
+        let checking_versions = self.versions_busy(&env_id);
+        let harness_header = div()
+            .mt(px(6.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text_secondary).child(t("new.harness")))
+            .child(
+                div()
+                    .id("new-check-versions")
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .text_size(px(11.))
+                    .text_color(if checking_versions { theme.text_muted } else { theme.accent })
+                    .when(!checking_versions, |this| {
+                        this.cursor_pointer()
+                            .hover(|style| style.bg(theme.hover))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.check_versions(&check_env, cx)))
+                    })
+                    .child(if checking_versions { t("harness.checking") } else { t("menu.check_versions") }),
+            );
         let panel = div()
             .id("new-session")
             .track_focus(&dialog.focus)
@@ -723,7 +746,7 @@ impl Shell {
             .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(t("new.title")))
             .child(section("new.environment"))
             .child(env_row)
-            .child(section("new.harness"))
+            .child(harness_header)
             .child(harness_row)
             .children(install)
             .child(section("new.project"))

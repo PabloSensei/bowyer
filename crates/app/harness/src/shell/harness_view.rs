@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use model::{EnvId, HarnessKind};
+use model::{EnvId, HarnessKind, SessionKey};
 use ui_kit::prelude::*;
 use ui_kit::*;
 
@@ -141,6 +141,8 @@ pub(super) struct HarnessVersions {
     /// Whether the last look at npm reached nothing (no network, say): tried again soon.
     latest_failed: bool,
     fetching: bool,
+    /// Set by an explicit "Check for updates" so npm is still forced once `found` arrives.
+    force_latest: bool,
     /// Harnesses whose update runs now.
     updating: HashSet<(EnvId, HarnessKind)>,
     /// A release an update ended without reaching (the installer's channel lags npm, say):
@@ -175,6 +177,10 @@ impl HarnessVersions {
 
     pub(super) fn is_updating(&self, env: &EnvId, harness: &HarnessKind) -> bool {
         self.updating.contains(&(env.clone(), harness.clone()))
+    }
+
+    pub(super) fn clear_unreachable(&mut self, env: &EnvId) {
+        self.unreachable.retain(|(host, _), _| host != env);
     }
 
     /// Whether what npm said is fresh enough: a look that reached nothing is kept for much
@@ -232,13 +238,17 @@ impl Shell {
                         if let Some(target) = check.target {
                             versions.unreachable.insert(key, target);
                         }
-                        this.status = Some(t("harness.not_updated").replace("{harness}", check.harness.label()));
+                        let message = t("harness.not_updated").replace("{harness}", check.harness.label());
+                        this.report_update_notice(message, None, cx);
                     } else if let Some(after) = after {
                         versions.unreachable.remove(&key);
+                        this.harness_notice = None;
                         this.status = Some(t("harness.updated").replace("{harness}", check.harness.label()).replace("{version}", &after));
                     }
                 }
-                this.want_latest(false, cx);
+                let force_latest = std::mem::take(&mut this.harness_versions.force_latest);
+                this.want_latest(force_latest, cx);
+                this.finish_version_check();
                 cx.notify();
             })
             .ok();
@@ -336,9 +346,11 @@ impl Shell {
             this.update(cx, |this, cx| {
                 let versions = &mut this.harness_versions;
                 versions.fetching = false;
+                versions.force_latest = false;
                 versions.latest_ms = now_ms();
                 versions.latest_failed = failed;
                 versions.latest.extend(latest);
+                this.finish_version_check();
                 cx.notify();
             })
             .ok();
@@ -351,36 +363,78 @@ impl Shell {
         .detach();
     }
 
+    pub(super) fn versions_busy(&self, env: &EnvId) -> bool {
+        self.harness_versions.probing.contains(env) || self.harness_versions.fetching
+    }
+
+    pub(super) fn jump_to_busy_session(&mut self, key: SessionKey, cx: &mut Context<Self>) {
+        self.harness_notice = None;
+        self.settings = None;
+        self.mission = None;
+        self.open_session(key, cx);
+        self.show_selected_in_tree();
+    }
+
+    fn finish_version_check(&mut self) {
+        if self.harness_versions.probing.is_empty()
+            && !self.harness_versions.fetching
+            && self.status.as_deref() == Some(t("harness.checking"))
+        {
+            self.status = None;
+        }
+    }
+
     /// Asks the environment and npm again, now: "Check for updates".
     pub(super) fn check_versions(&mut self, env: &EnvId, cx: &mut Context<Self>) {
+        self.harness_versions.clear_unreachable(env);
+        self.harness_versions.force_latest = true;
         self.want_versions(env, true, cx);
         self.want_latest(true, cx);
         self.status = Some(t("harness.checking").to_owned());
         cx.notify();
     }
 
+    /// Shows why a harness update did not run or did not move its version, both in the
+    /// open modal (which covers the sidebar status bar) and in the center pane.
+    fn report_update_notice(&mut self, message: String, session: Option<SessionKey>, cx: &mut Context<Self>) {
+        self.status = Some(message.clone());
+        self.harness_notice = Some((message.clone(), session));
+        if let Some(dialog) = &mut self.new_session {
+            dialog.error = Some(message.clone());
+        }
+        if let Some(dialog) = &mut self.transfer {
+            dialog.set_error(message);
+        }
+        cx.notify();
+    }
+
     /// Whether a turn of the harness runs in the environment: its program is in use, and on
-    /// Windows its file cannot be replaced.
-    fn harness_busy(&self, env: &EnvId, harness: &HarnessKind) -> bool {
-        self.runs.iter().any(|run| !run.finished && run.key.env == *env && run.key.harness == *harness)
+    /// Windows its file cannot be replaced. Returns the running session's key and title.
+    fn harness_busy(&self, env: &EnvId, harness: &HarnessKind) -> Option<(SessionKey, String)> {
+        let run = self.runs.iter().find(|run| !run.finished && run.key.env == *env && run.key.harness == *harness)?;
+        Some((run.key.clone(), self.quit_session_title(&run.key)))
     }
 
     /// Runs the harness's update in the window's terminal and, when that ends, asks its
     /// version again.
     pub(super) fn update_harness(&mut self, env_id: EnvId, harness: HarnessKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.harness_busy(&env_id, &harness) {
-            self.status = Some(t("harness.busy").replace("{harness}", harness.label()));
-            cx.notify();
+        if let Some((key, title)) = self.harness_busy(&env_id, &harness) {
+            let base = t("harness.busy").replace("{harness}", harness.label());
+            let message = format!("{base} ({title})");
+            self.report_update_notice(message, (!key.id.is_empty()).then_some(key), cx);
             return;
         }
         let (Some(args), Some(env)) = (update_args(&harness), self.env_for(&env_id)) else { return };
         let line = launch::harness_tool_line(&*env, &program(&harness), args);
         let title = t("harness.update_title").replace("{harness}", harness.label());
         if !self.show_in_terminal(line, title, window, cx) {
-            self.status = Some(t("harness.update_failed").replace("{harness}", harness.label()));
-            cx.notify();
+            self.report_update_notice(t("harness.update_failed").replace("{harness}", harness.label()), None, cx);
             return;
         }
+        self.harness_notice = None;
+        self.new_session = None;
+        self.transfer = None;
+        self.settings = None;
         let Some(terminal) = self.terminals.last().map(|view| view.entity_id()) else { return };
         let check = UpdateCheck {
             harness: harness.clone(),
@@ -575,5 +629,9 @@ mod tests {
         assert_eq!(versions.newer(&env, &HarnessKind::Claude), None, "an update that did not reach it asks no more");
         versions.latest.insert("@anthropic-ai/claude-code", "2.1.332".to_owned());
         assert_eq!(versions.newer(&env, &HarnessKind::Claude).as_deref(), Some("2.1.332"), "a later release asks again");
+        versions.unreachable.insert((EnvId::ssh("work"), HarnessKind::OpenCode), "2.6.4".to_owned());
+        versions.clear_unreachable(&env);
+        assert!(versions.unreachable.contains_key(&(EnvId::ssh("work"), HarnessKind::OpenCode)));
+        assert!(!versions.unreachable.contains_key(&(env.clone(), HarnessKind::Claude)));
     }
 }

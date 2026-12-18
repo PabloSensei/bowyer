@@ -1178,6 +1178,7 @@ pub struct Shell {
     /// Claude Code settings.
     skill_ask: Option<SkillAsk>,
     status: Option<String>,
+    pub(super) harness_notice: Option<(String, Option<SessionKey>)>,
     /// The memory's config of a turn on a host, by its text, already put there: where and
     /// when. The next turns name the file instead of a round trip before they start.
     placed_mcp: HashMap<String, (String, std::time::Instant)>,
@@ -1409,6 +1410,7 @@ impl Shell {
             extensions_of: None,
             skill_ask: None,
             status: None,
+            harness_notice: None,
             placed_mcp: HashMap::new(),
             background_open: false,
             worktree: None,
@@ -4407,12 +4409,45 @@ impl Shell {
 
     /// The conversation, and the terminal panel under it when it is shown.
     fn render_center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.global::<Theme>();
         let pane = if self.mission_open() {
             self.render_mission(cx)
         } else {
             self.render_conversation_pane(window, cx).into_any_element()
         };
-        let Some(panel) = self.render_terminal_panel(cx) else { return pane };
+        let notice = self.harness_notice.clone().map(|(text, jump)| {
+            island(&theme)
+                .flex_none()
+                .mt(px(EDGE))
+                .px(px(12.))
+                .py(px(7.))
+                .border_color(theme.warning_mark)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.5))
+                        .child(div().flex_none().size(px(8.)).rounded_full().bg(theme.warning_mark))
+                        .child(div().flex_1().min_w_0().text_color(theme.text).child(text))
+                        .when_some(jump, |this, key| {
+                            this.child(chip("harness-notice-open", t("path.open"), &theme).on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| this.jump_to_busy_session(key.clone(), cx),
+                            )))
+                        })
+                        .child(
+                            icon_button("harness-notice-close", "general/close", t("settings.close"), None, &theme)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.harness_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+        let panel = self.render_terminal_panel(cx);
+        if notice.is_none() && panel.is_none() {
+            return pane;
+        }
         let edge = div()
             .id("terminal-edge")
             .flex_none()
@@ -4432,8 +4467,8 @@ impl Shell {
             .min_w_0()
             .h_full()
             .child(div().flex().flex_1().min_h_0().child(pane))
-            .child(edge)
-            .child(panel)
+            .children(notice)
+            .when_some(panel, |this, panel| this.child(edge).child(panel))
             .into_any_element()
     }
 

@@ -79,7 +79,7 @@ pub(super) fn quit_title_text(renamed: Option<&str>, harness_title: Option<Strin
 
 impl Shell {
     /// The Bowyer name the user gave the session when renamed, otherwise the harness title.
-    fn quit_session_title(&self, key: &SessionKey) -> String {
+    pub(super) fn quit_session_title(&self, key: &SessionKey) -> String {
         quit_title_text(
             self.placements.get(key).and_then(|placement| placement.title.as_deref()),
             self.summary(key).map(session_title),
