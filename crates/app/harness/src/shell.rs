@@ -796,7 +796,7 @@ fn lasted(duration: std::time::Duration) -> String {
 /// Models a turn can ask for, per harness; `None` is the harness default.
 fn model_presets(harness: &HarnessKind) -> &'static [Option<&'static str>] {
     match harness {
-        HarnessKind::Claude => &[None, Some("haiku"), Some("sonnet"), Some("opus")],
+        HarnessKind::Claude => &[None, Some("haiku"), Some("sonnet"), Some("opus"), Some("fable")],
         HarnessKind::OpenCode => &[None, Some("opencode-go/deepseek-v4.1-flash"), Some("opencode-go/deepseek-v4-pro")],
         _ => &[None],
     }

@@ -2513,11 +2513,14 @@ mod tests {
     #[test]
     fn a_session_goes_on_with_the_model_its_history_used() {
         assert_eq!(history_model(&HarnessKind::Claude, "claude-opus-5-5").as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(history_model(&HarnessKind::Claude, "claude-opus-5-6").as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(history_model(&HarnessKind::Claude, "claude-sonnet-5-6").as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(history_model(&HarnessKind::Claude, "fable").as_deref(), Some("fable"));
         assert_eq!(history_model(&HarnessKind::Claude, "haiku").as_deref(), Some("haiku"));
         assert_eq!(history_model(&HarnessKind::Claude, "<synthetic>"), None);
         assert_eq!(history_model(&HarnessKind::Claude, "us.anthropic.claude-sonnet-5-5"), None, "a provider's own name stays with its host");
         assert!(foreign_model(&HarnessKind::Claude, "us.anthropic.claude-sonnet-5-5"));
-        assert!(!foreign_model(&HarnessKind::Claude, "sonnet") && !foreign_model(&HarnessKind::Claude, "claude-opus-5-5"));
+        assert!(!foreign_model(&HarnessKind::Claude, "sonnet") && !foreign_model(&HarnessKind::Claude, "fable") && !foreign_model(&HarnessKind::Claude, "claude-opus-5-6"));
         assert!(!foreign_model(&HarnessKind::Codex, "gpt-5.5-codex"));
         assert_eq!(history_model(&HarnessKind::OpenCode, "deepseek-v4.1-flash").as_deref(), Some("opencode-go/deepseek-v4.1-flash"));
         assert_eq!(history_model(&HarnessKind::OpenCode, "some-other-model"), None, "OpenCode needs its provider");

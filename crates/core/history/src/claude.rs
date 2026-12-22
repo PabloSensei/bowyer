@@ -709,6 +709,7 @@ impl ClaudeParser {
         "assistant" => {
             let message_id = value.pointer("/message/id").and_then(Value::as_str).unwrap_or("").to_owned();
             let model = value.pointer("/message/model").and_then(Value::as_str).map(str::to_owned);
+            let fast = value.pointer("/message/usage/speed").and_then(Value::as_str) == Some("fast");
             let usage = usage_of(value);
             if let Some(usage) = usage {
                 if !self.calls_by_message.contains_key(&message_id) {
@@ -719,7 +720,18 @@ impl ClaudeParser {
                         self.transcript.last_request_ms = Some(self.transcript.last_request_ms.map_or(sent, |last| last.max(sent)));
                     }
                 }
-                self.calls_by_message.insert(message_id.clone(), (model.clone(), usage, timestamp_ms));
+                let priced_model = if fast {
+                    model.as_deref().map(|name| {
+                        if model::pricing::is_fast_model(name) {
+                            name.to_owned()
+                        } else {
+                            format!("{name}@fast")
+                        }
+                    })
+                } else {
+                    model.clone()
+                };
+                self.calls_by_message.insert(message_id.clone(), (priced_model, usage, timestamp_ms));
             }
             if let Some(model) = &model
                 && !model.starts_with('<')
@@ -1905,5 +1917,32 @@ Task 0.16: previews"), "Task 0.16: previews");
         std::fs::write(projects.join("s2.jsonl"), SESSION.replace("\"s1\"", "\"s2\"")).unwrap();
         let after = ClaudeSource.scan(&crate::test_env::Unreadable::all(env), &Known(before.clone()), dir.path()).unwrap();
         assert_eq!(after, before, "the known session stays; the new one waits for a read");
+    }
+
+    #[test]
+    fn fast_speed_calls_are_bucketed_separately_from_standard() {
+        let mut parser = ClaudeParser::default();
+        let line = |id: &str, speed: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": "2026-12-22T10:00:00.000Z",
+                "message": {
+                    "id": id,
+                    "model": "claude-opus-5-6",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 1000, "output_tokens": 500, "speed": speed}
+                }
+            })
+        };
+        parser.feed(&line("m1", "standard"));
+        parser.feed(&line("m2", "fast"));
+        let transcript = parser.finish();
+        assert_eq!(transcript.model.as_deref(), Some("claude-opus-5-6"));
+        let buckets: Vec<&str> = transcript.usage_by_model.iter().map(|(b, _)| b.as_str()).collect();
+        assert_eq!(buckets, vec!["claude-opus-5-6", "claude-opus-5-6@fast"]);
+        let (cost, complete) = model::pricing::session_cost(&transcript.usage_by_model);
+        assert!(complete);
+        // 1K in + 500 out standard ($0.004 + $0.010) + fast ($0.008 + $0.020) = $0.042
+        assert!((cost - 0.042).abs() < 1e-9, "{cost}");
     }
 }

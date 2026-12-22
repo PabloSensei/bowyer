@@ -22,6 +22,16 @@ impl Price {
         Self { input, output, cache_write, cache_write_long, cache_read }
     }
 
+    fn scaled(self, factor: f64) -> Self {
+        Self::new(
+            self.input * factor,
+            self.output * factor,
+            self.cache_write * factor,
+            self.cache_write_long * factor,
+            self.cache_read * factor,
+        )
+    }
+
     /// The cost of these tokens in USD.
     pub fn cost(&self, usage: &Usage) -> f64 {
         // `cache_write_long` is a part of `cache_write`: clamp it so a reader that gives
@@ -50,6 +60,18 @@ pub enum CacheKind {
 
 const LONG_PROMPT: &str = "@long";
 const PEAK: &str = "@peak";
+const FAST: &str = "@fast";
+
+/// Whether a model or bucket name refers to fast-mode inference (e.g. `claude-opus-5-6-fast`
+/// or `claude-opus-5-6@fast`).
+pub fn is_fast_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.ends_with(FAST)
+        || lower
+            .split(['@', '['])
+            .next()
+            .is_some_and(|name| name.split('-').any(|part| part == "fast"))
+}
 
 /// The version of a Claude model from its name, as (major, minor): `claude-opus-5-5` is
 /// (5, 5), `claude-sonnet-4-5-20250929` (4, 5), `claude-sonnet-4-20250514` (4, 0), the
@@ -89,21 +111,23 @@ fn family(model: &str) -> Option<(Price, CacheKind)> {
         };
         return claude(price);
     }
+    let fast = if is_fast_model(m) { 2.0 } else { 1.0 };
     if m.contains("fable") {
-        return claude(Price::new(8.0, 40.0, 10.0, 16.0, 0.20));
+        return claude(Price::new(8.0, 40.0, 10.0, 16.0, 0.20).scaled(fast));
     }
     if m.contains("opus") {
-        return claude(Price::new(4.0, 20.0, 5.0, 8.0, 0.20));
+        return claude(Price::new(4.0, 20.0, 5.0, 8.0, 0.20).scaled(fast));
     }
     if m.contains("sonnet") {
-        return claude(Price::new(2.0, 10.0, 2.5, 4.0, 0.10));
+        return claude(Price::new(2.0, 10.0, 2.5, 4.0, 0.10).scaled(fast));
     }
     if m.contains("haiku") {
-        return claude(if m.ends_with(LONG_PROMPT) {
+        let base = if m.contains(LONG_PROMPT) {
             Price::new(0.50, 2.50, 0.625, 1.0, 0.05)
         } else {
             Price::new(0.10, 0.50, 0.125, 0.20, 0.01)
-        });
+        };
+        return claude(base.scaled(fast));
     }
     if m.contains("deepseek") {
         let peak = if m.ends_with(PEAK) { 2.0 } else { 1.0 };
@@ -113,23 +137,19 @@ fn family(model: &str) -> Option<(Price, CacheKind)> {
             // deepseek-flash, also served as deepseek-v4.1-flash and deepseek-v4-flash.
             Price::new(0.15, 0.60, 0.15, 0.15, 0.003)
         };
-        let scaled = Price::new(
-            base.input * peak,
-            base.output * peak,
-            base.cache_write * peak,
-            base.cache_write_long * peak,
-            base.cache_read * peak,
-        );
-        return Some((scaled, CacheKind::Automatic));
+        return Some((base.scaled(peak), CacheKind::Automatic));
     }
-    if m.contains("gemini") {
+    if m.contains("gemini") || m.contains("orchestrator") {
         // Gemini, as Antigravity names it: the API's ids (`gemini-4-neon-high`) and the
-        // names the app shows (`Gemini 4 Neon (High)`). Its cache is implicit and short:
-        // a prefix stays warm for minutes, and a read costs a tenth of the input.
+        // names the app shows (`Gemini Neon (High)`, `Gemini Helium (High)`,
+        // `Orchestrator (Carbon)`). Its cache is implicit and short: a prefix stays warm
+        // for minutes, and a read costs a fraction of the input.
         let price = if m.contains("lite") || m.contains("hydrogen") {
             Price::new(0.10, 0.40, 0.10, 0.10, 0.01)
         } else if m.contains("flash") || m.contains("argon") {
             Price::new(0.30, 2.50, 0.30, 0.30, 0.03)
+        } else if m.contains("helium") {
+            Price::new(1.50, 7.50, 1.50, 1.50, 0.075)
         } else if m.contains("neon") {
             Price::new(1.25, 10.0, 1.25, 1.25, 0.125)
         } else if m.contains("carbon") || m.contains("pro") || m.contains("ultra") {
@@ -199,8 +219,18 @@ pub fn bucket(model: &str, usage: &Usage, timestamp_ms: i64) -> String {
 }
 
 /// The model name of a bucket.
-pub fn bucket_model(bucket: &str) -> &str {
-    bucket.trim_end_matches(LONG_PROMPT).trim_end_matches(PEAK)
+pub fn bucket_model(mut bucket: &str) -> &str {
+    loop {
+        if let Some(rest) = bucket
+            .strip_suffix(LONG_PROMPT)
+            .or_else(|| bucket.strip_suffix(PEAK))
+            .or_else(|| bucket.strip_suffix(FAST))
+        {
+            bucket = rest;
+        } else {
+            return bucket;
+        }
+    }
 }
 
 /// The cost of a session from its tokens per bucket, and whether every bucket had a price.
@@ -340,6 +370,10 @@ mod tests {
     #[test]
     fn claude_versions_are_read_from_the_name() {
         assert_eq!(claude_version("claude-opus-5-5"), Some((5, 5)));
+        assert_eq!(claude_version("claude-opus-5-6"), Some((5, 6)));
+        assert_eq!(claude_version("claude-sonnet-5-6"), Some((5, 6)));
+        assert_eq!(claude_version("claude-opus-5-6-fast"), Some((5, 6)));
+        assert_eq!(claude_version("claude-opus-5-6@fast"), Some((5, 6)));
         assert_eq!(claude_version("claude-opus-5-5[1m]"), Some((5, 5)));
         assert_eq!(claude_version("claude-haiku-5-5@long"), Some((5, 5)));
         assert_eq!(claude_version("claude-sonnet-4-5-20250929"), Some((4, 5)));
@@ -347,6 +381,23 @@ mod tests {
         assert_eq!(claude_version("claude-3-5-sonnet-20241022"), Some((3, 5)));
         assert_eq!(claude_version("claude-fable-5-2"), Some((5, 2)));
         assert_eq!(claude_version("gpt-5.5"), None);
+    }
+
+    #[test]
+    fn claude_5_6_and_fast_mode_are_priced_accurately() {
+        let opus = Price::new(4.0, 20.0, 5.0, 8.0, 0.20);
+        let opus_fast = Price::new(8.0, 40.0, 10.0, 16.0, 0.40);
+        let sonnet = Price::new(2.0, 10.0, 2.5, 4.0, 0.10);
+        assert_eq!(price_of("claude-opus-5-6"), Some(opus));
+        assert_eq!(price_of("claude-sonnet-5-6"), Some(sonnet));
+        assert_eq!(price_of("claude-opus-5-6-fast"), Some(opus_fast));
+        assert_eq!(price_of("claude-opus-5-6@fast"), Some(opus_fast));
+        assert_eq!(price_of("claude-opus-5-6-fast@fast"), Some(opus_fast), "never double-scaled");
+        assert_eq!(price_of("claude-opus-5-6-fast[1m]"), Some(opus_fast));
+        assert_eq!(bucket_model("claude-opus-5-6@fast"), "claude-opus-5-6");
+        assert_eq!(bucket_model("claude-haiku-5-5@fast@long"), "claude-haiku-5-5");
+        assert!(!is_fast_model("claude-opus-5-6"));
+        assert!(!is_fast_model("claude-breakfast-5-6"), "only the fast segment or @fast suffix");
     }
 
     /// The models before 5 are priced as they were, not as the ones of their family now.
@@ -437,6 +488,12 @@ mod tests {
     #[test]
     fn gemini_models_are_priced_by_their_tier() {
         assert_eq!(price_of("gemini-4-neon-medium").unwrap(), Price::new(1.25, 10.0, 1.25, 1.25, 0.125));
+        assert_eq!(price_of("gemini-helium-high").unwrap(), Price::new(1.50, 7.50, 1.50, 1.50, 0.075));
+        assert_eq!(price_of("Gemini Helium (High)").unwrap(), Price::new(1.50, 7.50, 1.50, 1.50, 0.075));
+        assert_eq!(price_of("Orchestrator (Neon)").unwrap(), Price::new(1.25, 10.0, 1.25, 1.25, 0.125));
+        assert_eq!(price_of("Orchestrator (Carbon)").unwrap(), Price::new(2.0, 12.0, 2.0, 2.0, 0.20));
+        assert_eq!(price_of("gemini-pro-orchestrator").unwrap(), Price::new(2.0, 12.0, 2.0, 2.0, 0.20));
+        assert_eq!(price_of("gemini-pro-orchestrator-neon").unwrap(), Price::new(1.25, 10.0, 1.25, 1.25, 0.125));
         assert_eq!(price_of("gemini-4-carbon").unwrap(), Price::new(2.0, 12.0, 2.0, 2.0, 0.20));
         assert_eq!(price_of("gemini-4-argon").unwrap(), Price::new(0.30, 2.50, 0.30, 0.30, 0.03));
         assert_eq!(price_of("gemini-4-hydrogen").unwrap(), Price::new(0.10, 0.40, 0.10, 0.10, 0.01));

@@ -186,7 +186,7 @@ pub fn window_of(model: &str) -> Option<u64> {
     }
     // DeepSeek has a window of a million tokens; Gemini's is exactly a million, and
     // Antigravity names it by its own label such as "Gemini 3.1 Pro (High)".
-    if model.contains("gemini") {
+    if model.contains("gemini") || model.contains("orchestrator") {
         return Some(1_000_000);
     }
     if model.contains("deepseek") {
@@ -265,6 +265,11 @@ mod tests {
     #[test]
     fn gemini_has_a_window_of_a_million() {
         assert_eq!(window_of("gemini-4-neon-high"), Some(1_000_000));
+        assert_eq!(window_of("gemini-helium-high"), Some(1_000_000));
+        assert_eq!(window_of("Orchestrator (Neon)"), Some(1_000_000));
+        assert_eq!(window_of("claude-opus-5-6"), Some(1_000_000));
+        assert_eq!(window_of("claude-sonnet-5-6"), Some(1_000_000));
+        assert_eq!(window_of("claude-opus-5-6-fast"), Some(1_000_000));
         assert_eq!(window_of("Gemini 4 Neon (High)"), Some(1_000_000));
         assert_eq!(window_of("gemini-2.5-flash"), Some(1_000_000));
         assert_eq!(window_of("deepseek-v4.1-flash"), Some(1_048_576));
